@@ -1,0 +1,86 @@
+extends SceneTree
+## Headless physics sanity check: godot --headless --path . --script res://test_sim.gd
+
+var _bike: Node3D
+
+func _rider_balance() -> void:
+	# simulated rider: steer into the fall, gentle like a human
+	Input.action_release("steer_left")
+	Input.action_release("steer_right")
+	if _bike.lean > 0.04:
+		Input.action_press("steer_right", clampf(_bike.lean * 1.2, 0.0, 0.6))
+	elif _bike.lean < -0.04:
+		Input.action_press("steer_left", clampf(-_bike.lean * 1.2, 0.0, 0.6))
+
+func _pedal_mash(t: float) -> void:
+	var right := int(t * 3.0) % 2 == 0
+	Input.action_press("pedal_right" if right else "pedal_left", 1.0)
+	Input.action_release("pedal_left" if right else "pedal_right")
+
+func _coast() -> void:
+	Input.action_release("pedal_right")
+	Input.action_release("pedal_left")
+
+func _init() -> void:
+	_bike = load("res://bike.gd").new()
+	root.add_child(_bike)
+	if _bike.chassis == null:  # _ready deferred in SceneTree harness
+		_bike._build_visuals()
+	var dt := 1.0 / 60.0
+	var t := 0.0
+
+	print("--- sprint: mash 3 Hz/side + rider balance ---")
+	for i in 60 * 20:
+		t += dt
+		_pedal_mash(t)
+		_rider_balance()
+		_bike._physics_process(dt)
+		if i % 300 == 299:
+			print("t=%4.1f  v=%5.1f km/h  cadence=%4.0f rpm  lean=%5.2f  state=%d" % [t, _bike.speed * 3.6, _bike.cadence * 60.0 / TAU, _bike.lean, _bike.state])
+	_coast()
+
+	print("--- coast 5s ---")
+	for i in 60 * 5:
+		t += dt
+		_rider_balance()
+		_bike._physics_process(dt)
+	print("t=%4.1f  v=%5.1f km/h" % [t, _bike.speed * 3.6])
+
+	print("--- full rear brake (expect skid, no crash) ---")
+	Input.action_press("brake_rear", 1.0)
+	for i in 60 * 5:
+		t += dt
+		_rider_balance()
+		_bike._physics_process(dt)
+		if i % 60 == 59:
+			print("t=%4.1f  v=%5.1f km/h  skid=%s  msg=%s" % [t, _bike.speed * 3.6, _bike.skid, _bike.message])
+	Input.action_release("brake_rear")
+
+	print("--- sprint, then full front brake (expect ENDO) ---")
+	for i in 60 * 15:
+		t += dt
+		_pedal_mash(t)
+		_rider_balance()
+		_bike._physics_process(dt)
+	_coast()
+	Input.action_release("steer_left")
+	Input.action_release("steer_right")
+	Input.action_press("brake_front", 1.0)
+	print("before brake: state=%d v=%.1f km/h" % [_bike.state, _bike.speed * 3.6])
+	_bike._physics_process(dt)
+	print("v=%5.1f km/h  state=%d  msg=%s" % [_bike.speed * 3.6, _bike.state, _bike.message])
+	Input.action_release("brake_front")
+
+	print("--- standstill, no rider input (expect slow TOPPLE) ---")
+	Input.action_release("steer_left")
+	Input.action_release("steer_right")
+	_bike.reset_to(Vector3.ZERO)
+	var fell_at := -1.0
+	var t0 := t
+	for i in 60 * 6:
+		t += dt
+		_bike._physics_process(dt)
+		if fell_at < 0.0 and _bike.state == 1:
+			fell_at = t - t0
+	print("fell after %.1f s  msg=%s" % [fell_at, _bike.message])
+	quit()

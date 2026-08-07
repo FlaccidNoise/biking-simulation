@@ -97,9 +97,9 @@ func _process(dt: float) -> void:
 
 	# HUD
 	speed_label.text = "%3.0f km/h" % (bike.speed * 3.6)
-	cadence_label.text = "%3.0f rpm%s" % [bike.cadence * 60.0 / TAU, "  SKID" if bike.skid else ""]
+	cadence_label.text = "%3.0f rpm%s%s" % [bike.cadence * 60.0 / TAU, "  SKID" if bike.skid else "", "  FOOT DOWN" if bike.foot_down else ""]
 	phase_marker.position.x = 320.0 * bike.crank_phase / TAU
-	lean_tick.position.x = 160.0 + clampf(bike.lean / 1.1, -1.0, 1.0) * 150.0
+	lean_tick.position.x = 640.0 + clampf(bike.lean / 1.1, -1.0, 1.0) * 150.0
 	l_fill.size.y = 60.0 * Input.get_action_strength("pedal_left")
 	r_fill.size.y = 60.0 * Input.get_action_strength("pedal_right")
 	l_fill.position.y = 60.0 - l_fill.size.y

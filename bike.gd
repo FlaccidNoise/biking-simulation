@@ -13,7 +13,7 @@ const COM_HEIGHT := 1.05
 const CG_FRONT_DIST := 0.58       # horizontal dist, front contact patch -> under-CoM
 const GEAR_RATIO := 2.6
 const CRANK_INERTIA := 0.12
-const MAX_CRANK_TORQUE := 45.0    # N.m per foot, mid-stroke
+const MAX_CRANK_TORQUE := 80.0    # N.m per foot, mid-stroke
 const MAX_CADENCE := 13.0         # rad/s the legs can push (~125 rpm)
 const CDA := 0.45
 const RHO := 1.225
@@ -34,6 +34,7 @@ var crank_speed := 0.0
 var cadence := 0.0                # smoothed, for HUD
 var state := RIDING
 var skid := false
+var foot_down := false             # a foot is planted (very low speed balance save)
 var message := ""
 var message_t := 0.0
 var obstacles: Array[AABB] = []
@@ -45,12 +46,16 @@ var _wobble_t := 0.0
 
 # attachment nodes (visuals hang off these)
 var chassis: Node3D
-var fork: Node3D
-var front_spinner: Node3D
-var rear_spinner: Node3D
-var crank: Node3D
 var leg_l: Node3D
 var leg_r: Node3D
+
+# rigged model (Bellanger bicycle, CC-BY 3.0): parts are skeleton bones
+var _skel: Skeleton3D
+var _b_steer := -1
+var _b_crank := -1
+var _b_wf := -1
+var _b_wr := -1
+var _wheel_angle := 0.0
 
 
 func _ready() -> void:
@@ -103,13 +108,13 @@ func _physics_process(dt: float) -> void:
 	# ---------- drivetrain ----------
 	var wheel_crank := speed / WHEEL_R / GEAR_RATIO  # crank speed if clutch engaged
 	var leg_factor := clampf(1.0 - crank_speed / MAX_CADENCE, 0.0, 1.0)
-	var torque_r := rt * maxf(0.15, sin(crank_phase)) * MAX_CRANK_TORQUE * leg_factor  # 0.15 floor: no dead spot at top/bottom
-	var torque_l := lt * maxf(0.15, sin(crank_phase + PI)) * MAX_CRANK_TORQUE * leg_factor
+	var torque_r := rt * maxf(0.3, sin(crank_phase)) * MAX_CRANK_TORQUE * leg_factor  # 0.3 floor: forgiving of mistimed mashes
+	var torque_l := lt * maxf(0.3, sin(crank_phase + PI)) * MAX_CRANK_TORQUE * leg_factor
 	var crank_torque := torque_r + torque_l
 	if (rt > 0.7 and _prev_rt <= 0.7 and torque_r > 5.0) \
 			or (lt > 0.7 and _prev_lt <= 0.7 and torque_l > 5.0):
-		crank_torque += 15.0 * leg_factor  # launch kick on a fresh hard pull
-		lean_vel += (1.0 if torque_r > torque_l else -1.0) * 0.35 * leg_factor  # sprint rock
+		crank_torque += 30.0 * leg_factor  # launch kick on a fresh hard pull
+		lean_vel += (1.0 if torque_r > torque_l else -1.0) * 0.2 * leg_factor  # sprint rock
 	_prev_rt = rt
 	_prev_lt = lt
 	var drive_force := 0.0
@@ -159,8 +164,7 @@ func _physics_process(dt: float) -> void:
 	var max_steer := lerpf(0.6, 0.09, clampf(speed / 11.0, 0.0, 1.0))
 	steer = move_toward(steer, steer_in * max_steer, (5.0 + 6.0 * agility) * dt)
 	var yaw_rate := speed * tan(steer) / WHEELBASE
-	if skid:
-		yaw_rate += randf_range(-1.0, 1.0) * agility * 0.8  # fishtail
+	var fishtail := randf_range(-1.0, 1.0) * agility * 0.25 if skid else 0.0  # visual yaw noise, not grip-checked
 
 	# friction circle: cornering + braking share grip
 	var lat_a := yaw_rate * speed
@@ -171,26 +175,29 @@ func _physics_process(dt: float) -> void:
 		return
 	elif total_a > grip:
 		speed *= 1.0 - clampf((total_a - grip) / grip, 0.0, 0.4) * 2.0 * dt
-	yaw -= yaw_rate * dt
+	yaw -= (yaw_rate + fishtail) * dt
 
 	var lean_eq := atan(lat_a / GRAV)
-	var spring := lerpf(2.5, 16.0, agility)
-	var damp := lerpf(1.2, 7.0, agility)
-	var topple := (1.0 - agility) * 16.0 * (0.35 + 0.65 * clampf(speed / 1.5, 0.0, 1.0))  # softer at launch (foot push-off)
+	var spring := lerpf(5.0, 16.0, agility)   # self-stability grows with speed
+	var damp := lerpf(2.5, 7.0, agility)
+	var topple := (1.0 - agility) * 12.0 * (0.35 + 0.65 * clampf(speed / 1.5, 0.0, 1.0))  # softer at launch
 	_wobble_t += dt
-	var wobble := sin(_wobble_t * 7.3) * sin(_wobble_t * 3.1) * (1.0 - agility) * 6.0 * clampf(speed * 2.0, 0.3, 1.0)  # small even at standstill: track-stands need correction
-	var rock := (torque_r - torque_l) / MAX_CRANK_TORQUE * 0.8
-	var balance := (1.0 - agility) * 9.0 * steer_in  # steer into the fall
+	var wobble := sin(_wobble_t * 7.3) * sin(_wobble_t * 3.1) * (1.0 - agility) * 3.5 * clampf(speed * 2.0, 0.3, 1.0)
+	var rock := (torque_r - torque_l) / MAX_CRANK_TORQUE * 0.5
+	var balance := (1.0 - agility) * 12.0 * steer_in  # steer into the fall
 	var lean_acc := spring * (lean_eq - lean) - damp * lean_vel \
 		+ topple * sin(lean) + wobble + rock - balance
+	# feet-down save: below ~4 km/h a planted foot catches big leans
+	foot_down = false
+	var feet := 1.0 - clampf(speed / 1.2, 0.0, 1.0)
+	if feet > 0.0 and absf(lean) > 0.25:
+		foot_down = true
+		lean_acc += -(lean - 0.25 * signf(lean)) * 60.0 * feet - lean_vel * 10.0 * feet
 	lean_vel += lean_acc * dt
 	lean += lean_vel * dt
 
 	if absf(lean) > 1.1:
-		_crash("SLIDEOUT — buried the edge of the tire")
-		return
-	if absf(lean) > 0.9 and speed <= 3.0:
-		_crash("TOPPLED — keep your balance at low speed")
+		_crash("WENT DOWN — buried it past the point of no return")
 		return
 
 	# ---------- move ----------
@@ -265,116 +272,53 @@ func _strut(parent: Node3D, from: Vector3, to: Vector3, thick: float, color: Col
 	return mi
 
 
-func _wheel(parent: Node3D) -> Node3D:
-	var spinner := Node3D.new()
-	parent.add_child(spinner)
-	var tire := MeshInstance3D.new()
-	var tm := TorusMesh.new()
-	tm.outer_radius = WHEEL_R
-	tm.inner_radius = WHEEL_R - 0.05
-	tire.mesh = tm
-	tire.rotation.y = PI * 0.5
-	tire.material_override = _mat(Color(0.09, 0.09, 0.1))
-	spinner.add_child(tire)
-	var hub := MeshInstance3D.new()
-	var hm := CylinderMesh.new()
-	hm.top_radius = 0.02
-	hm.bottom_radius = 0.02
-	hm.height = 0.07
-	hub.mesh = hm
-	hub.rotation.z = PI * 0.5
-	hub.material_override = _mat(Color(0.6, 0.6, 0.62))
-	spinner.add_child(hub)
-	for i in 4:
-		var spoke := MeshInstance3D.new()
-		var sm := BoxMesh.new()
-		sm.size = Vector3(0.005, WHEEL_R * 1.85, 0.005)
-		spoke.mesh = sm
-		spoke.rotation.x = i * PI * 0.25
-		spoke.material_override = _mat(Color(0.55, 0.55, 0.58))
-		spinner.add_child(spoke)
-	return spinner
-
-
 func _build_visuals() -> void:
-	var frame_col := Color(0.7, 0.15, 0.12)
-	var dark := Color(0.15, 0.15, 0.17)
 	chassis = Node3D.new()
 	add_child(chassis)
 
-	var rear_axle := Vector3(0, WHEEL_R, 0.55)
-	var front_axle := Vector3(0, WHEEL_R, -0.50)
-	var bb := Vector3(0, 0.30, 0.12)          # bottom bracket
-	var seat_top := Vector3(0, 0.95, 0.35)
-	var head_top := Vector3(0, 0.98, -0.44)
+	# rigged bike model: front is +Z in model space, physics forward is -Z -> flip
+	var inst: Node3D = load("res://assets/clint-bellanger-bicycle-rigged.glb").instantiate()
+	inst.rotation.y = PI
+	inst.scale = Vector3.ONE * 1.42  # model wheel r=0.246 -> 0.35
+	chassis.add_child(inst)
+	_skel = inst.find_child("Skeleton3D", true, false)
+	_b_steer = _skel.find_bone("Steering")
+	_b_crank = _skel.find_bone("CrankArm")
+	_b_wf = _skel.find_bone("WheelFront")
+	_b_wr = _skel.find_bone("WheelBack")
 
-	rear_spinner = _wheel(chassis)
-	rear_spinner.position = rear_axle
-	_strut(chassis, bb, seat_top, 0.025, frame_col)                 # seat tube
-	_strut(chassis, bb, head_top + Vector3(0, -0.12, 0), 0.03, frame_col)  # down tube
-	_strut(chassis, seat_top, head_top, 0.025, frame_col)           # top tube
-	_strut(chassis, bb + Vector3(0.04, 0, 0), rear_axle + Vector3(0.04, 0, 0), 0.015, frame_col)
-	_strut(chassis, bb + Vector3(-0.04, 0, 0), rear_axle + Vector3(-0.04, 0, 0), 0.015, frame_col)
-	_box(chassis, Vector3(0.22, 0.05, 0.24), seat_top + Vector3(0, 0.04, 0.02), dark)  # saddle
-
-	fork = Node3D.new()
-	fork.position = head_top
-	chassis.add_child(fork)
-	_strut(fork, Vector3.ZERO, front_axle - head_top + Vector3(0, 0, -0.02), 0.02, dark)
-	front_spinner = _wheel(fork)
-	front_spinner.position = front_axle - head_top
-	# handlebar
-	var bar := MeshInstance3D.new()
-	var barm := CylinderMesh.new()
-	barm.top_radius = 0.015
-	barm.bottom_radius = 0.015
-	barm.height = 0.56
-	bar.mesh = barm
-	bar.rotation.z = PI * 0.5
-	bar.position = Vector3(0, 0.05, -0.02)
-	bar.material_override = _mat(dark)
-	fork.add_child(bar)
-
-	# crank + pedals
-	crank = Node3D.new()
-	crank.position = bb
-	chassis.add_child(crank)
-	_box(crank, Vector3(0.03, 0.17, 0.03), Vector3(0.09, 0.085, 0), dark)
-	_box(crank, Vector3(0.03, 0.17, 0.03), Vector3(-0.09, -0.085, 0), dark)
-	_box(crank, Vector3(0.1, 0.02, 0.14), Vector3(0.09, 0.18, 0), dark)   # pedal R
-	_box(crank, Vector3(0.1, 0.02, 0.14), Vector3(-0.09, -0.18, 0), dark) # pedal L
-
-	# rider
+	# rider (primitives, tuned by eye for the scaled model)
 	var hoodie := Color(0.2, 0.35, 0.7)
 	var pants := Color(0.16, 0.16, 0.2)
-	_strut(chassis, Vector3(0, 1.02, 0.30), Vector3(0, 1.45, -0.02), 0.15, hoodie)  # torso
+	_strut(chassis, Vector3(0, 1.06, 0.28), Vector3(0, 1.48, -0.06), 0.16, hoodie)  # torso
 	var head := MeshInstance3D.new()
 	var sm := SphereMesh.new()
 	sm.radius = 0.11
 	sm.height = 0.22
 	head.mesh = sm
-	head.position = Vector3(0, 1.58, -0.10)
+	head.position = Vector3(0, 1.62, -0.14)
 	head.material_override = _mat(Color(0.85, 0.68, 0.58))
 	chassis.add_child(head)
-	_strut(chassis, Vector3(0.15, 1.42, 0.0), Vector3(0.27, 1.03, -0.46), 0.045, hoodie)   # arm R
-	_strut(chassis, Vector3(-0.15, 1.42, 0.0), Vector3(-0.27, 1.03, -0.46), 0.045, hoodie) # arm L
+	_strut(chassis, Vector3(0.15, 1.45, -0.02), Vector3(0.26, 1.12, -0.50), 0.045, hoodie)   # arm R
+	_strut(chassis, Vector3(-0.15, 1.45, -0.02), Vector3(-0.26, 1.12, -0.50), 0.045, hoodie) # arm L
 	leg_r = Node3D.new()
-	leg_r.position = Vector3(0.10, 1.02, 0.27)
+	leg_r.position = Vector3(0.10, 1.06, 0.28)
 	chassis.add_child(leg_r)
-	_box(leg_r, Vector3(0.08, 0.46, 0.09), Vector3(0, -0.23, 0), pants)
+	_box(leg_r, Vector3(0.08, 0.5, 0.09), Vector3(0, -0.25, 0), pants)
 	leg_l = Node3D.new()
-	leg_l.position = Vector3(-0.10, 1.02, 0.27)
+	leg_l.position = Vector3(-0.10, 1.06, 0.28)
 	chassis.add_child(leg_l)
-	_box(leg_l, Vector3(0.08, 0.46, 0.09), Vector3(0, -0.23, 0), pants)
+	_box(leg_l, Vector3(0.08, 0.5, 0.09), Vector3(0, -0.25, 0), pants)
 	_update_visuals(0.0)
 
 
 func _update_visuals(dt: float) -> void:
 	chassis.rotation.z = -lean
-	fork.rotation.y = steer
-	var wspin := speed / WHEEL_R * dt
-	front_spinner.rotation.x += wspin
-	rear_spinner.rotation.x += wspin
-	crank.rotation.x = -crank_phase
+	_wheel_angle += speed / WHEEL_R * dt
+	# bones: right-multiplying rest by a local-axis quat rotates about the bone's own axis
+	_skel.set_bone_pose_rotation(_b_steer, Quaternion(Vector3(0, 1, 0), steer))
+	_skel.set_bone_pose_rotation(_b_wf, Quaternion(Vector3(1, 0, 0), _wheel_angle))
+	_skel.set_bone_pose_rotation(_b_wr, Quaternion(Vector3(1, 0, 0), _wheel_angle))
+	_skel.set_bone_pose_rotation(_b_crank, Quaternion(Vector3(1, 0, 0), -crank_phase))
 	leg_r.rotation.x = -0.55 - sin(crank_phase) * 0.4
 	leg_l.rotation.x = -0.55 - sin(crank_phase + PI) * 0.4

@@ -36,6 +36,11 @@ Pedalling is two separate inputs — alternate them to move.
 |---|---|---|
 | `pedal_left` | Left arrow | Left trigger |
 | `pedal_right` | Right arrow | Right trigger |
+| `brake_rear` | Z | Left shoulder |
+| `brake_front` | X | Right shoulder |
+| `steer_left` / `steer_right` | A / D | Left stick |
+| `jump` (hold to preload, release to pop) | Space | A / Cross |
+| `restart` | R | Start |
 
 Rebind in Godot under *Project → Project Settings → Input Map*.
 
@@ -53,8 +58,11 @@ assets/         models and textures
 
 ## Status
 
-Prototype. The pedal-alternation feel is the thing being tested; there is no
-game loop, scoring, or objective yet.
+Prototype. The traversal feel is the thing being tested: pedal-alternation
+drivetrain, dual brakes with weight transfer, lean cornering, preload jump,
+ramps and rollers where speed comes from terrain, crash telegraphs (rumble,
+red vignette, tire chirp), and a speed-feel camera. There is no game loop,
+scoring, or objective yet.
 
 ## License
 

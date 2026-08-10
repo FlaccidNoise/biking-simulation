@@ -30,6 +30,8 @@ const JUMP_POP_MAX := 5.0         # m/s at full preload
 const NOSE_DIP_POP := 1.2         # extra m/s for front brake held through the preload
 const COYOTE := 0.1
 const JUMP_BUFFER := 0.15
+const CRASH_TIME := 0.9           # topple-then-respawn duration
+const CRASH_SKIP_T := 0.3         # s before a button press can skip the rest
 const LAND_CONE := 0.9            # rad of pitch mismatch the tires forgive
 const LAND_FREE := 0.6            # mismatch under this costs nothing — the slope projection
                                   # already absorbs the fall, so only sloppy landings scrub
@@ -50,6 +52,7 @@ var crank_speed := 0.0
 var cadence := 0.0                # smoothed, for HUD
 var state := RIDING
 var skid := false
+var danger := 0.0                  # 0..1 crash-risk telegraph, max of near-threshold signals
 var foot_down := false             # a foot is planted (very low speed balance save)
 var message := ""
 var message_t := 0.0
@@ -115,6 +118,7 @@ func reset_to(pos: Vector3) -> void:
 	_jump_buf = 0.0
 	_coyote = 0.0
 	_pitch = 0.0
+	danger = 0.0
 	state = RIDING
 	rotation.y = yaw
 	chassis.rotation.z = 0.0
@@ -131,16 +135,20 @@ func _physics_process(dt: float) -> void:
 
 	if state == CRASHED:
 		_crash_timer -= dt
-		lean = move_toward(lean, 1.45 * (signf(lean) if lean != 0.0 else 1.0), 3.0 * dt)
+		lean = move_toward(lean, 1.45 * (signf(lean) if lean != 0.0 else 1.0), 6.0 * dt)
 		chassis.rotation.z = -lean
-		speed = move_toward(speed, 0.0, 4.0 * dt)
+		speed = move_toward(speed, 0.0, 8.0 * dt)
 		position += forward_dir() * speed * dt
 		var crash_h: float = _ground(position)["h"]
 		vy -= GRAV * dt
 		position.y = maxf(position.y + vy * dt, crash_h)
 		if position.y <= crash_h:
 			vy = 0.0
-		if _crash_timer <= 0.0:
+		var skip_ready := CRASH_TIME - _crash_timer > CRASH_SKIP_T
+		var skip_input := Input.is_action_pressed("jump") \
+			or Input.get_action_strength("pedal_right") > 0.5 \
+			or Input.get_action_strength("pedal_left") > 0.5
+		if _crash_timer <= 0.0 or (skip_ready and skip_input):
 			reset_to(position)
 		return
 
@@ -201,6 +209,7 @@ func _physics_process(dt: float) -> void:
 	# ---------- brakes (weight transfer, lockup, endo) ----------
 	skid = false
 	var brake_decel := 0.0
+	var endo_frac := 0.0
 	if speed > 0.05 and not airborne:
 		var rear_demand := br * BRAKE_REAR
 		var front_demand := bf * BRAKE_FRONT
@@ -208,7 +217,9 @@ func _physics_process(dt: float) -> void:
 		# quasi-static weight transfer: braking unloads the rear wheel
 		var rear_frac := clampf((WHEELBASE - CG_FRONT_DIST) / WHEELBASE \
 			- total_demand * COM_HEIGHT / (GRAV * WHEELBASE), 0.0, 1.0)
-		if total_demand > GRAV * CG_FRONT_DIST / COM_HEIGHT and speed > 2.0:
+		var endo_thresh := GRAV * CG_FRONT_DIST / COM_HEIGHT
+		endo_frac = clampf((total_demand / endo_thresh - 0.75) / 0.25, 0.0, 1.0)
+		if total_demand > endo_thresh and speed > 2.0:
 			_crash("ENDO — over the bars!")
 			return
 		var rear_avail := MU * rear_frac * GRAV
@@ -255,6 +266,7 @@ func _physics_process(dt: float) -> void:
 	lean_vel += lean_acc * dt
 	lean += lean_vel * dt
 
+	var lean_frac := clampf((absf(lean) / 1.1 - 0.7) / 0.3, 0.0, 1.0) if not airborne else 0.0
 	if not airborne and absf(lean) > 1.1:
 		_crash("WENT DOWN — buried it past the point of no return")
 		return
@@ -263,14 +275,17 @@ func _physics_process(dt: float) -> void:
 	var yaw_rate := yaw_steer + speed * 0.25 * tan(lean)
 	var fishtail := randf_range(-1.0, 1.0) * agility * 0.25 if skid else 0.0  # visual yaw noise, not grip-checked
 
+	var grip_frac := 0.0
 	if airborne:
 		yaw_rate *= AIR_AUTHORITY
 	else:
 		# friction circle: cornering + braking share grip
 		var lat_a := yaw_rate * speed
 		var grip := MU * GRAV * (0.55 if skid else 1.0)
+		var grip_cap := grip * 1.3
 		var total_a := sqrt(lat_a * lat_a + accel * accel)
-		if total_a > grip * 1.3 and speed > 3.0:
+		grip_frac = clampf((total_a / grip_cap - 0.7) / 0.3, 0.0, 1.0)
+		if total_a > grip_cap and speed > 3.0:
 			_crash("SLIDEOUT — asked for more grip than the tires have")
 			return
 		elif total_a > grip:
@@ -300,9 +315,13 @@ func _physics_process(dt: float) -> void:
 	# ---------- vertical ----------
 	var land := _ground(position)
 	var lh: float = land["h"]
+	var land_frac := 0.0
 	if airborne:
 		vy -= GRAV * (AIR_FALL_G if vy < 0.0 else 1.0) * dt
 		position.y += vy * dt
+		# predicted landing mismatch: approximated with the current ground sample, not a forward sim
+		var mismatch_now := absf(atan2(vy, maxf(speed, 2.0)) - atan(grade))
+		land_frac = clampf((mismatch_now / LAND_CONE - 0.6) / 0.4, 0.0, 1.0)
 		if position.y <= lh and not _touchdown(land):
 			return
 	elif prev_y + vy * dt - 0.5 * GRAV * dt * dt > lh:
@@ -324,6 +343,7 @@ func _physics_process(dt: float) -> void:
 
 	var pitch_to := atan2(vy, maxf(speed, 2.0)) if airborne else atan(grade) - 0.14 * crouch * _preload_bf
 	_pitch = lerpf(_pitch, pitch_to, 1.0 - exp(-12.0 * dt))
+	danger = maxf(maxf(grip_frac, endo_frac), maxf(lean_frac, land_frac))
 	_update_visuals(dt)
 
 
@@ -349,7 +369,7 @@ func _touchdown(land: Dictionary) -> bool:
 
 func _crash(kind: String) -> void:
 	state = CRASHED
-	_crash_timer = 1.8
+	_crash_timer = CRASH_TIME
 	skid = false
 	_flash(kind)
 	crashed.emit(kind)

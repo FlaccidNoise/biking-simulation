@@ -20,12 +20,14 @@ void fragment() {
 const VIGNETTE_SHADER := """
 shader_type canvas_item;
 uniform float strength : hint_range(0.0, 1.0) = 0.0;
+uniform float danger : hint_range(0.0, 1.0) = 0.0;
 void fragment() {
 	// aspect-correct, then normalise so r = 1 at the corners on any viewport
 	float aspect = SCREEN_PIXEL_SIZE.y / SCREEN_PIXEL_SIZE.x;
 	vec2 d = (SCREEN_UV - vec2(0.5)) * vec2(aspect, 1.0);
 	float r = length(d) / length(vec2(0.5 * aspect, 0.5));
-	COLOR = vec4(0.0, 0.0, 0.0, smoothstep(0.45, 1.0, r) * strength);
+	vec3 col = mix(vec3(0.0), vec3(0.35, 0.02, 0.02), danger);
+	COLOR = vec4(col, smoothstep(0.45, 1.0, r) * strength);
 }
 """
 
@@ -65,6 +67,8 @@ const SHAKE_LAND_MAX := 0.12      # m, at LAND_VN_MAX sink rate
 const SHAKE_SKID := 0.045
 const STREAK_SPEED_MIN := 9.0
 const STREAK_MAX := 36
+const RUMBLE_WEAK_MAX := 0.6      # weak motor at danger = 1
+const RUMBLE_PULSE_DECAY := 0.25  # s for a rumble spike to fade
 
 # Rideable street furniture, past the cone slalom (which ends at z=-176).
 # "ramp" is a linear wedge, h=0 at z_base rising to h at z_lip; "roll" is a
@@ -96,6 +100,8 @@ var _was_airborne := false
 var _blur_t := 0.0
 var _shake := 0.0
 var _shake_phase := 0.0
+var _rumble_pulse := 0.0          # strong-motor spike, decays
+var _prev_danger := 0.0
 
 var speed_label: Label
 var cadence_label: Label
@@ -152,6 +158,7 @@ func _ready() -> void:
 	bike.ground = ground_height
 	bike.position = start_pos
 	add_child(bike)
+	bike.crashed.connect(_on_bike_crashed)
 
 	cam = Camera3D.new()
 	cam.fov = FOV_BASE
@@ -174,12 +181,14 @@ func _process(dt: float) -> void:
 		_cam_pos = start_pos + Vector3(0, CAM_RISE_REST + 1.4, CAM_DIST_REST)  # don't fly back
 
 	_update_camera(dt)
+	_update_rumble(dt)
 
 	# HUD
 	speed_label.text = "%3.0f km/h" % (bike.speed * 3.6)
 	cadence_label.text = "%3.0f rpm%s%s" % [bike.cadence * 60.0 / TAU, "  SKID" if bike.skid else "", "  FOOT DOWN" if bike.foot_down else ""]
 	phase_marker.position.x = 320.0 * bike.crank_phase / TAU
 	lean_tick.position.x = 640.0 + clampf(bike.lean / 1.1, -1.0, 1.0) * 150.0
+	lean_tick.color = Color(1, 1, 0.2).lerp(Color(1, 0.15, 0.1), bike.danger)
 	l_fill.size.y = 60.0 * Input.get_action_strength("pedal_left")
 	r_fill.size.y = 60.0 * Input.get_action_strength("pedal_right")
 	l_fill.position.y = 60.0 - l_fill.size.y
@@ -221,6 +230,7 @@ func _update_camera(dt: float) -> void:
 			_blur_t = BLUR_PULSE
 		if not bike.airborne:
 			_shake = maxf(_shake, clampf(absf(_prev_vy) / 8.0, 0.0, 1.0) * SHAKE_LAND_MAX)
+			_rumble_pulse = maxf(_rumble_pulse, 0.3)
 		_was_airborne = bike.airborne
 	_prev_vy = bike.vy
 	if bike.skid:
@@ -240,6 +250,7 @@ func _update_camera(dt: float) -> void:
 	vignette_rect.visible = vig > 0.003
 	if vignette_rect.visible:
 		vignette_mat.set_shader_parameter("strength", vig)
+		vignette_mat.set_shader_parameter("danger", bike.danger)
 
 	_blur_t = maxf(_blur_t - dt, 0.0)
 	blur_rect.visible = _blur_t > 0.0  # hidden = no screen copy
@@ -250,6 +261,22 @@ func _update_camera(dt: float) -> void:
 	streaks.emitting = speed > STREAK_SPEED_MIN
 	if streaks.emitting:
 		streaks.amount_ratio = clampf((speed - STREAK_SPEED_MIN) / 5.0, 0.15, 1.0)
+
+
+## Weak motor ramps with danger; strong motor is a decaying pulse fed by crash,
+## touchdown, and crossing into the red.
+func _update_rumble(dt: float) -> void:
+	var d: float = bike.danger
+	if d > 0.85 and _prev_danger <= 0.85:
+		_rumble_pulse = maxf(_rumble_pulse, 0.6)
+	_prev_danger = d
+	_rumble_pulse = maxf(_rumble_pulse - dt / RUMBLE_PULSE_DECAY, 0.0)
+	if not Input.get_connected_joypads().is_empty():
+		Input.start_joy_vibration(0, d * RUMBLE_WEAK_MAX, _rumble_pulse, 0.08)
+
+
+func _on_bike_crashed(_kind: String) -> void:
+	_rumble_pulse = 1.0
 
 
 ## Full-rect shader pass on its own CanvasLayer. Negative order keeps it under the HUD.

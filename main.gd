@@ -94,6 +94,33 @@ const THUD_LEVEL := 0.8
 const POP_LEVEL := 0.5
 const POP_VY_MIN := 1.5           # vertical kick that means a jump, not a ramp launch
 const CRASH_LEVEL := 0.9
+const PASSBY_LEVEL := 0.75
+
+# --- traffic. Same-direction lanes run slower than the bike so overtaking is the
+# verb; oncoming lanes are there for the whoosh. Three invariants keep it fair:
+# a lane never packs tighter than TRAFFIC_HEADWAY, spawns on one side stay
+# TRAFFIC_STAGGER apart in z so the pair is never abreast, and nothing crosses
+# TRAFFIC_Z_LO into the stunt strip. Lane half-width is 0.85 and the bike clips
+# at 0.6, so the centre line stays ridable with all four lanes occupied.
+const TRAFFIC_Z_HI := 25.0        # same-direction entry / oncoming exit
+const TRAFFIC_Z_LO := -172.0      # oncoming entry / same-direction exit; strip starts at -176
+const TRAFFIC_CAR := Vector3(1.7, 1.4, 4.2)
+const TRAFFIC_HEADWAY := 18.0
+const TRAFFIC_STAGGER := 10.0
+const TRAFFIC_COUNT := 10
+const TRAFFIC_FILL := 150.0       # depth the opening grid is spread over, short of the zone end
+# x=4.25 puts the outer flank at 5.1, flush with the inner face of the parked
+# row at 6.0 — half a car further out and the two meshes interpenetrate.
+const TRAFFIC_LANES := [
+	{"x": 2.5, "dir": -1.0, "pair": 1, "v0": 5.0, "v1": 8.0},
+	{"x": 4.25, "dir": -1.0, "pair": 0, "v0": 5.0, "v1": 8.0},
+	{"x": -2.5, "dir": 1.0, "pair": 3, "v0": 8.0, "v1": 12.0},
+	{"x": -4.25, "dir": 1.0, "pair": 2, "v0": 8.0, "v1": 12.0},
+]
+const PASSBY_NEAR := 1.3          # m from the car body, measured off the AABB
+const PASSBY_REARM := 3.0
+const PASSBY_REL_SPEED := 6.0
+const PASSBY_RUMBLE := 0.25
 
 # Rideable street furniture, past the cone slalom (which ends at z=-176).
 # "ramp" is a linear wedge, h=0 at z_base rising to h at z_lip; "roll" is a
@@ -136,6 +163,12 @@ var snd_chirp: AudioStreamPlayer
 var snd_thud: AudioStreamPlayer
 var snd_crash: AudioStreamPlayer
 var snd_pop: AudioStreamPlayer
+var snd_passby: AudioStreamPlayer
+
+var _obstacles: Array[AABB] = []  # shared with the bike by reference
+var _traffic := []                # {mesh, lane, z, v, v_now, armed}
+var _traffic_i0 := 0              # first traffic entry in _obstacles; parked cars sit below it
+var _traffic_rng := RandomNumberGenerator.new()
 
 var _tire_gain := 0.0
 var _wind_gain := 0.0
@@ -155,6 +188,8 @@ var front_light: ColorRect
 
 
 func _ready() -> void:
+	if bike != null:
+		return  # the SceneTree harnesses call _ready themselves; building twice duplicates the world
 	var env := WorldEnvironment.new()
 	var e := Environment.new()
 	var sky := Sky.new()
@@ -189,6 +224,8 @@ func _ready() -> void:
 
 	var obstacles: Array[AABB] = []
 	_build_cars(obstacles)
+	_obstacles = obstacles
+	_build_traffic()
 	_build_buildings()
 	_build_cones()
 	_build_terrain()
@@ -239,6 +276,10 @@ func _process(dt: float) -> void:
 	front_light.color = Color(1, 0.2, 0.1) if Input.get_action_strength("brake_front") > 0.1 else Color(0.3, 0.12, 0.1)
 	msg_label.text = bike.message
 	msg_label.modulate.a = clampf(bike.message_t, 0.0, 1.0)
+
+
+func _physics_process(dt: float) -> void:
+	_update_traffic(dt)
 
 
 func _update_camera(dt: float) -> void:
@@ -380,9 +421,11 @@ func _build_audio() -> void:
 	snd_thud = _player("thud", false)
 	snd_crash = _player("crash", false)
 	snd_pop = _player("pop", false)
+	snd_passby = _player("passby", false)
 	snd_chirp.volume_db = _db(CHIRP_LEVEL)
 	snd_crash.volume_db = _db(CRASH_LEVEL)
 	snd_pop.volume_db = _db(POP_LEVEL)
+	snd_passby.volume_db = _db(PASSBY_LEVEL)
 
 
 func _player(file: String, bed: bool) -> AudioStreamPlayer:
@@ -473,6 +516,152 @@ func _build_cars(obstacles: Array[AABB]) -> void:
 			mi.material_override = _mat(car_cols[rng.randi() % car_cols.size()])
 			add_child(mi)
 			obstacles.append(AABB(Vector3(x - size.x / 2, 0, z - size.z / 2), size))
+
+
+## True when z is TRAFFIC_HEADWAY clear of every other car in the lane and
+## TRAFFIC_STAGGER clear of the other lane on the same side. The second test is
+## what guarantees a diagonal gap: a side is never blocked across both lanes.
+func _traffic_slot_free(lane: int, self_i: int, z: float) -> bool:
+	var pair: int = TRAFFIC_LANES[lane]["pair"]
+	for i in _traffic.size():
+		if i == self_i:
+			continue
+		var c: Dictionary = _traffic[i]
+		var gap := absf(c["z"] - z)
+		if c["lane"] == lane and gap < TRAFFIC_HEADWAY:
+			return false
+		if c["lane"] == pair and gap < TRAFFIC_STAGGER:
+			return false
+	return true
+
+
+## Re-entry z for a recycled car. The search always steps +Z, which is out the
+## back for the same-direction lanes and further up the street for the oncoming
+## ones — either way it moves away from the stunt strip, never toward it.
+func _traffic_entry(lane: int, self_i: int) -> float:
+	var base: float = TRAFFIC_Z_HI if TRAFFIC_LANES[lane]["dir"] < 0.0 else TRAFFIC_Z_LO
+	for k in 16:
+		var z := base + k * TRAFFIC_STAGGER
+		if _traffic_slot_free(lane, self_i, z):
+			return z
+	return base + 16 * TRAFFIC_STAGGER
+
+
+func _build_traffic() -> void:
+	_traffic_rng.seed = 20260810
+	var cols := [Color(0.5, 0.5, 0.55), Color(0.6, 0.25, 0.2), Color(0.2, 0.3, 0.55),
+		Color(0.55, 0.5, 0.3), Color(0.7, 0.7, 0.72)]
+	var lamp_mat := StandardMaterial3D.new()
+	lamp_mat.albedo_color = Color(1, 0.97, 0.85)
+	lamp_mat.emission_enabled = true
+	lamp_mat.emission = Color(1, 0.95, 0.75)
+	lamp_mat.emission_energy_multiplier = 4.0
+	_traffic_i0 = _obstacles.size()
+	for i in TRAFFIC_COUNT:
+		var lane: int = i % TRAFFIC_LANES.size()
+		var lc: Dictionary = TRAFFIC_LANES[lane]
+		var dir: float = lc["dir"]
+		var mi := MeshInstance3D.new()
+		var bm := BoxMesh.new()
+		bm.size = TRAFFIC_CAR
+		mi.mesh = bm
+		mi.material_override = _mat(cols[_traffic_rng.randi() % cols.size()])
+		if dir > 0.0:
+			# headlights: at 100 m the box is a few pixels, but the pair of bright
+			# dots reads as "coming at you" long before the shape does
+			for sx: float in [-0.55, 0.55]:
+				var lamp := MeshInstance3D.new()
+				var lb := BoxMesh.new()
+				lb.size = Vector3(0.34, 0.2, 0.12)
+				lamp.mesh = lb
+				lamp.position = Vector3(sx, -0.2, TRAFFIC_CAR.z * 0.5)
+				lamp.material_override = lamp_mat
+				mi.add_child(lamp)
+		add_child(mi)
+
+		# opening grid: one lane's cars are evenly spread over TRAFFIC_FILL with
+		# enough jitter to look unplanned but not enough to break the headway
+		var in_lane: int = ceili(float(TRAFFIC_COUNT - lane) / TRAFFIC_LANES.size())
+		var slot: float = (i / TRAFFIC_LANES.size() + 0.5 + _traffic_rng.randf_range(-0.25, 0.25)) \
+			* TRAFFIC_FILL / in_lane
+		var base: float = TRAFFIC_Z_HI if dir < 0.0 else TRAFFIC_Z_LO
+		var z := base + dir * slot
+		_traffic.append({"mesh": mi, "lane": lane, "z": z, "v": 0.0, "v_now": 0.0, "armed": true})
+		for _k in 3:  # nudge deeper until the stagger clears; bounded so it stays short of the strip
+			if _traffic_slot_free(lane, i, z):
+				break
+			z += dir * TRAFFIC_STAGGER
+		var c: Dictionary = _traffic[i]
+		c["z"] = z
+		c["v"] = _traffic_rng.randf_range(lc["v0"], lc["v1"])
+		c["v_now"] = c["v"]
+		_obstacles.append(AABB())
+		_traffic_place(i)
+
+
+## Write a car's mesh and its AABB entry from its lane and z. One source for both
+## so collision can never drift off the thing you are looking at.
+func _traffic_place(i: int) -> void:
+	var c: Dictionary = _traffic[i]
+	var x: float = TRAFFIC_LANES[c["lane"]]["x"]
+	var z: float = c["z"]
+	c["mesh"].position = Vector3(x, TRAFFIC_CAR.y * 0.5, z)
+	_obstacles[_traffic_i0 + i] = AABB(
+		Vector3(x - TRAFFIC_CAR.x * 0.5, 0.0, z - TRAFFIC_CAR.z * 0.5), TRAFFIC_CAR)
+
+
+func _update_traffic(dt: float) -> void:
+	var bp: Vector3 = bike.position
+	var bv: Vector3 = bike.forward_dir() * bike.speed
+	var riding: bool = bike.state == BikeScript.RIDING
+
+	# Pass one reads the frame the bike already survived: its collision test ran
+	# against these same boxes, so anything still inside PASSBY_NEAR here missed.
+	for i in _traffic.size():
+		var c: Dictionary = _traffic[i]
+		var box: AABB = _obstacles[_traffic_i0 + i]
+		var dx: float = bp.x - clampf(bp.x, box.position.x, box.end.x)
+		var dz: float = bp.z - clampf(bp.z, box.position.z, box.end.z)
+		var d := sqrt(dx * dx + dz * dz)
+		if d > PASSBY_REARM:
+			c["armed"] = true
+		elif c["armed"] and d < PASSBY_NEAR and riding:
+			var car_v := Vector3(0, 0, TRAFFIC_LANES[c["lane"]]["dir"] * c["v_now"])
+			if (bv - car_v).length() > PASSBY_REL_SPEED:
+				c["armed"] = false
+				snd_passby.pitch_scale = randf_range(0.9, 1.1)
+				snd_passby.play()
+				_rumble_pulse = maxf(_rumble_pulse, PASSBY_RUMBLE)
+
+		# car-following: a faster car takes the speed of the one it is closing on
+		# rather than stacking into it, so a lane can never compact into a wall
+		var v: float = c["v"]
+		var lead_gap := INF
+		var lead_v := 0.0
+		for j in _traffic.size():
+			var o: Dictionary = _traffic[j]
+			if j == i or o["lane"] != c["lane"]:
+				continue
+			var g: float = (o["z"] - c["z"]) * TRAFFIC_LANES[c["lane"]]["dir"]
+			if g > 0.0 and g < lead_gap:
+				lead_gap = g
+				lead_v = o["v_now"]
+		if lead_gap < INF:
+			v = minf(v, lead_v + maxf(lead_gap - TRAFFIC_HEADWAY, 0.0) / dt)
+		c["v_now"] = v
+
+	for i in _traffic.size():
+		var c: Dictionary = _traffic[i]
+		var dir: float = TRAFFIC_LANES[c["lane"]]["dir"]
+		c["z"] += dir * c["v_now"] * dt
+		var exit_z: float = TRAFFIC_Z_LO if dir < 0.0 else TRAFFIC_Z_HI
+		if (c["z"] - exit_z) * dir > 0.0:
+			c["z"] = _traffic_entry(c["lane"], i)
+			var lc: Dictionary = TRAFFIC_LANES[c["lane"]]
+			c["v"] = _traffic_rng.randf_range(lc["v0"], lc["v1"])
+			c["v_now"] = c["v"]
+			c["armed"] = true
+		_traffic_place(i)
 
 
 func _build_buildings() -> void:

@@ -185,6 +185,23 @@ func _crash() -> PackedFloat32Array:
 	return out
 
 
+## Car pass-by: one noise source read through two bands, crossfaded high to low
+## across the sample. The Doppler drop is baked in that way, so the runtime only
+## has to play the file and jitter its pitch.
+func _passby() -> PackedFloat32Array:
+	var n := int(RATE * 0.5)
+	var w := _noise(n)
+	var hi := _biquad(w, "bp", 1500.0, 1.1)
+	var lo := _biquad(w, "bp", 600.0, 0.9)
+	var out := PackedFloat32Array()
+	out.resize(n)
+	for i in n:
+		out[i] = lerpf(hi[i], lo[i], clampf(float(i) / n * 1.8 - 0.35, 0.0, 1.0))
+	_env(out, 0.10, 0.13)  # swells over the approach, tails off behind you
+	_normalize(out, 0.85)
+	return out
+
+
 ## Jump pop: the high band peaks first and the low band later, which reads as a
 ## downward swoop without a time-varying filter.
 func _pop() -> PackedFloat32Array:
@@ -269,6 +286,7 @@ func _init() -> void:
 		"thud.wav": [_thud(), false],
 		"crash.wav": [_crash(), false],
 		"pop.wav": [_pop(), false],
+		"passby.wav": [_passby(), false],  # last: the shared rng stream is what keeps the others byte-identical
 	}
 	for name: String in files:
 		_write(name, files[name][0], files[name][1])

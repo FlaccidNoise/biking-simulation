@@ -78,6 +78,7 @@ func _init() -> void:
 			_mash(i * dt)
 			_balance()
 			_bike._physics_process(dt)
+			_bike.position.x = 0.0
 		Input.action_release("pedal_left")
 		Input.action_release("pedal_right")
 		var entry: float = _bike.speed
@@ -86,6 +87,7 @@ func _init() -> void:
 		for i in int(probe[0] * 60.0):
 			_balance()
 			_bike._physics_process(dt)
+			_bike.position.x = 0.0
 		Input.action_release("jump")
 		Input.action_release("brake_front")
 		var peak := 0.0
@@ -93,6 +95,7 @@ func _init() -> void:
 		for i in 60 * 3:
 			_balance()
 			_bike._physics_process(dt)
+			_bike.position.x = 0.0
 			peak = maxf(peak, _bike.position.y)
 			air += 1 if _bike.airborne else 0
 		print("  hold=%.2fs bf=%.1f  entry=%4.1f km/h  peak_y=%4.2f m  air=%3d fr  exit=%4.1f km/h  state=%d %s"

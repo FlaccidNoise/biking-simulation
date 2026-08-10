@@ -17,6 +17,17 @@ void fragment() {
 }
 """
 
+# Rideable street furniture, past the cone slalom (which ends at z=-176).
+# "ramp" is a linear wedge, h=0 at z_base rising to h at z_lip; "roll" is a
+# sine field. Rider travels -Z, so it meets the higher z first.
+const TERRAIN := [
+	{"kind": "roll", "x": 0.0, "hw": 4.0, "z0": -180.0, "z1": -198.0, "amp": 0.4, "wave": 6.0},
+	{"kind": "ramp", "x": 0.0, "hw": 2.0, "z_base": -203.0, "z_lip": -206.5, "h": 0.7},
+	{"kind": "ramp", "x": 0.0, "hw": 2.5, "z_base": -215.0, "z_lip": -220.0, "h": 1.2},
+	{"kind": "ramp", "x": 0.0, "hw": 3.0, "z_base": -230.0, "z_lip": -234.5, "h": 2.0},  # kicker
+	{"kind": "ramp", "x": 0.0, "hw": 4.0, "z_base": -246.0, "z_lip": -240.0, "h": 1.8},  # landing, 5.5 m gap
+]
+
 var bike: Node3D
 var cam: Camera3D
 var start_pos := Vector3(0, 0, 10)
@@ -69,9 +80,11 @@ func _ready() -> void:
 	_build_cars(obstacles)
 	_build_buildings()
 	_build_cones()
+	_build_terrain()
 
 	bike = BikeScript.new()
 	bike.obstacles = obstacles
+	bike.ground = ground_height
 	bike.position = start_pos
 	add_child(bike)
 
@@ -168,6 +181,61 @@ func _build_cones() -> void:
 		add_child(mi)
 
 
+## Analytic terrain sample. Returns {h: ground height, normal: unit surface normal}.
+func ground_height(pos: Vector3) -> Dictionary:
+	for f in TERRAIN:
+		if absf(pos.x - f["x"]) > f["hw"]:
+			continue
+		if f["kind"] == "ramp":
+			var span: float = f["z_lip"] - f["z_base"]
+			var t: float = (pos.z - f["z_base"]) / span
+			if t < 0.0 or t > 1.0:
+				continue
+			return {"h": t * f["h"], "normal": Vector3(0.0, 1.0, -f["h"] / span).normalized()}
+		if pos.z > f["z0"] or pos.z < f["z1"]:
+			continue
+		var u: float = (f["z0"] - pos.z) / f["wave"]
+		var a: float = f["amp"] * 0.5
+		return {
+			"h": a * (1.0 - cos(TAU * u)),
+			"normal": Vector3(0.0, 1.0, a * TAU * sin(TAU * u) / f["wave"]).normalized(),
+		}
+	return {"h": 0.0, "normal": Vector3.UP}
+
+
+func _build_terrain() -> void:
+	var deck := _mat(Color(0.45, 0.33, 0.2))
+	deck.cull_mode = BaseMaterial3D.CULL_DISABLED  # roller strip is a single-sided sweep
+	for f in TERRAIN:
+		var mi := MeshInstance3D.new()
+		mi.material_override = deck
+		if f["kind"] == "ramp":
+			var span: float = f["z_lip"] - f["z_base"]
+			var prism := PrismMesh.new()
+			prism.size = Vector3(absf(span), f["h"], f["hw"] * 2.0)
+			prism.left_to_right = 1.0  # apex to +X, then yawed onto the lip end
+			mi.mesh = prism
+			mi.position = Vector3(f["x"], f["h"] * 0.5, (f["z_base"] + f["z_lip"]) * 0.5)
+			mi.rotation.y = -PI * 0.5 * signf(span)
+		else:
+			var st := SurfaceTool.new()
+			st.begin(Mesh.PRIMITIVE_TRIANGLES)
+			var steps := 96
+			for i in steps:
+				var za: float = lerpf(f["z0"], f["z1"], float(i) / steps)
+				var zb: float = lerpf(f["z0"], f["z1"], float(i + 1) / steps)
+				var ha: float = ground_height(Vector3(f["x"], 0.0, za))["h"]
+				var hb: float = ground_height(Vector3(f["x"], 0.0, zb))["h"]
+				var xl: float = f["x"] - f["hw"]
+				var xr: float = f["x"] + f["hw"]
+				st.set_normal(ground_height(Vector3(f["x"], 0.0, (za + zb) * 0.5))["normal"])
+				for v in [Vector3(xl, ha, za), Vector3(xr, ha, za), Vector3(xr, hb, zb),
+						Vector3(xl, ha, za), Vector3(xr, hb, zb), Vector3(xl, hb, zb)]:
+					st.add_vertex(v)
+			mi.mesh = st.commit()
+		add_child(mi)
+
+
 var _mats := {}
 
 func _mat(color: Color) -> StandardMaterial3D:
@@ -233,5 +301,5 @@ func _build_hud() -> void:
 	msg_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 
 	var help := _hud_label(root, Vector2(20, 640), 16)
-	help.text = "LT/RT pedal (L/R arrows)  ·  LB rear / RB front brake (Z/X)  ·  stick steer (A/D)  ·  R restart"
+	help.text = "LT/RT pedal (L/R arrows)  ·  LB rear / RB front brake (Z/X)  ·  stick steer (A/D)  ·  hold A / Space to preload, release to jump  ·  R restart"
 	help.modulate = Color(1, 1, 1, 0.7)

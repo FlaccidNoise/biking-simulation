@@ -21,6 +21,22 @@ const CRR := 0.006
 const BRAKE_FRONT := 7.0          # m/s^2 demand at full pull
 const BRAKE_REAR := 4.0
 const MU := 1.1                   # tire grip
+const AIR_AUTHORITY := 0.3        # fraction of turn rate you keep off the ground
+const AIR_DRAG_MULT := 0.5        # tucked in the air
+const AIR_FALL_G := 1.7           # snappier arc past the apex
+const JUMP_HOLD_MAX := 0.5        # preload cap
+const JUMP_POP_MIN := 2.2         # m/s vertical on a tap
+const JUMP_POP_MAX := 5.0         # m/s at full preload
+const NOSE_DIP_POP := 1.2         # extra m/s for front brake held through the preload
+const COYOTE := 0.1
+const JUMP_BUFFER := 0.15
+const LAND_CONE := 0.9            # rad of pitch mismatch the tires forgive
+const LAND_FREE := 0.6            # mismatch under this costs nothing — the slope projection
+                                  # already absorbs the fall, so only sloppy landings scrub
+const LAND_ROLL := 0.75           # rad of lean on touchdown
+const LAND_VN_MAX := 8.0          # m/s into the surface before it's a case
+const LAND_KEEP_MIN := 0.75       # speed kept on the sloppiest legal landing
+const MAX_GRADE := 1.5            # steeper than this in one step is a wall, not a slope
 
 enum { RIDING, CRASHED }
 
@@ -38,11 +54,22 @@ var foot_down := false             # a foot is planted (very low speed balance s
 var message := ""
 var message_t := 0.0
 var obstacles: Array[AABB] = []
+var ground := Callable()          # world-supplied: (Vector3) -> {h: float, normal: Vector3}
+
+var vy := 0.0                     # vertical velocity
+var airborne := false
+var crouch := 0.0                 # 0..1 preload compression, for visuals
 
 var _prev_rt := 0.0
 var _prev_lt := 0.0
 var _crash_timer := 0.0
 var _wobble_t := 0.0
+var _preload_t := 0.0
+var _preload_bf := 0.0            # strongest front brake seen during the preload
+var _pop := 0.0                   # buffered impulse waiting for touchdown
+var _jump_buf := 0.0
+var _coyote := 0.0
+var _pitch := 0.0
 
 # attachment nodes (visuals hang off these)
 var chassis: Node3D
@@ -66,8 +93,13 @@ func forward_dir() -> Vector3:
 	return Vector3(-sin(yaw), 0.0, -cos(yaw))
 
 
+func _ground(pos: Vector3) -> Dictionary:
+	return ground.call(pos) if ground.is_valid() else {"h": 0.0, "normal": Vector3.UP}
+
+
 func reset_to(pos: Vector3) -> void:
 	position = pos
+	position.y = _ground(pos)["h"]
 	yaw = 0.0
 	speed = 0.0
 	lean = 0.0
@@ -75,9 +107,19 @@ func reset_to(pos: Vector3) -> void:
 	steer = 0.0
 	crank_speed = 0.0
 	cadence = 0.0
+	vy = 0.0
+	airborne = false
+	crouch = 0.0
+	_preload_t = 0.0
+	_preload_bf = 0.0
+	_jump_buf = 0.0
+	_coyote = 0.0
+	_pitch = 0.0
 	state = RIDING
 	rotation.y = yaw
 	chassis.rotation.z = 0.0
+	chassis.rotation.x = 0.0
+	chassis.position.y = 0.0
 	_flash("Back on the bike")
 
 
@@ -93,6 +135,11 @@ func _physics_process(dt: float) -> void:
 		chassis.rotation.z = -lean
 		speed = move_toward(speed, 0.0, 4.0 * dt)
 		position += forward_dir() * speed * dt
+		var crash_h: float = _ground(position)["h"]
+		vy -= GRAV * dt
+		position.y = maxf(position.y + vy * dt, crash_h)
+		if position.y <= crash_h:
+			vy = 0.0
 		if _crash_timer <= 0.0:
 			reset_to(position)
 		return
@@ -102,6 +149,30 @@ func _physics_process(dt: float) -> void:
 	var bf := Input.get_action_strength("brake_front")
 	var br := Input.get_action_strength("brake_rear")
 	var steer_in := Input.get_axis("steer_left", "steer_right")
+
+	# ---------- ground / jump ----------
+	var fwd := forward_dir()
+	var gnd := _ground(position)
+	var gn: Vector3 = gnd["normal"]
+	var grade := -(gn.x * fwd.x + gn.z * fwd.z) / maxf(gn.y, 0.05)  # rise per metre forward
+	_coyote = maxf(_coyote - dt, 0.0)
+	_jump_buf = maxf(_jump_buf - dt, 0.0)
+	if Input.is_action_pressed("jump"):
+		if not airborne or _coyote > 0.0:
+			_preload_t = minf(_preload_t + dt, JUMP_HOLD_MAX)
+			_preload_bf = maxf(_preload_bf, bf)
+	elif _preload_t > 0.0:
+		var charge := _preload_t / JUMP_HOLD_MAX
+		_pop = lerpf(JUMP_POP_MIN, JUMP_POP_MAX, charge) + _preload_bf * charge * NOSE_DIP_POP
+		_jump_buf = JUMP_BUFFER
+		_preload_t = 0.0
+		_preload_bf = 0.0
+	crouch = _preload_t / JUMP_HOLD_MAX
+	if _jump_buf > 0.0 and (not airborne or _coyote > 0.0):
+		vy = maxf(vy, 0.0) + _pop
+		airborne = true
+		_jump_buf = 0.0
+		_coyote = 0.0
 
 	# ---------- drivetrain ----------
 	var wheel_crank := speed / WHEEL_R / GEAR_RATIO  # crank speed if clutch engaged
@@ -116,7 +187,7 @@ func _physics_process(dt: float) -> void:
 	_prev_rt = rt
 	_prev_lt = lt
 	var drive_force := 0.0
-	if crank_torque > 0.0 and crank_speed >= wheel_crank - 0.01:
+	if not airborne and crank_torque > 0.0 and crank_speed >= wheel_crank - 0.01:
 		crank_speed = wheel_crank  # clutch locked to wheel
 		drive_force = crank_torque * GEAR_RATIO / WHEEL_R
 	else:  # freewheeling: legs spin the cranks up freely
@@ -130,7 +201,7 @@ func _physics_process(dt: float) -> void:
 	# ---------- brakes (weight transfer, lockup, endo) ----------
 	skid = false
 	var brake_decel := 0.0
-	if speed > 0.05:
+	if speed > 0.05 and not airborne:
 		var rear_demand := br * BRAKE_REAR
 		var front_demand := bf * BRAKE_FRONT
 		var total_demand := front_demand + rear_demand
@@ -152,9 +223,11 @@ func _physics_process(dt: float) -> void:
 		brake_decel = front_demand + rear_demand
 
 	# ---------- longitudinal ----------
-	var drag := 0.5 * RHO * CDA * speed * absf(speed)
-	var roll := CRR * MASS * GRAV * signf(speed)
+	var drag := 0.5 * RHO * CDA * speed * absf(speed) * (AIR_DRAG_MULT if airborne else 1.0)
+	var roll := 0.0 if airborne else CRR * MASS * GRAV * signf(speed)
 	var accel := (drive_force - drag - roll) / MASS - brake_decel
+	if not airborne:
+		accel -= GRAV * grade / sqrt(1.0 + grade * grade)  # climbs bleed speed, descents pay it back
 	speed = maxf(speed + accel * dt, 0.0)
 
 	# ---------- steering / lean ----------
@@ -166,23 +239,23 @@ func _physics_process(dt: float) -> void:
 
 	var spring := lerpf(5.0, 16.0, agility)   # self-stability grows with speed
 	var damp := lerpf(2.5, 7.0, agility)
-	var topple := (1.0 - agility) * 12.0 * (0.35 + 0.65 * clampf(speed / 1.5, 0.0, 1.0))  # softer at launch
+	var topple := 0.0 if airborne else (1.0 - agility) * 12.0 * (0.35 + 0.65 * clampf(speed / 1.5, 0.0, 1.0))  # softer at launch
 	_wobble_t += dt
-	var wobble := sin(_wobble_t * 7.3) * sin(_wobble_t * 3.1) * (1.0 - agility) * 3.5 * clampf(speed * 2.0, 0.3, 1.0)
+	var wobble := 0.0 if airborne else sin(_wobble_t * 7.3) * sin(_wobble_t * 3.1) * (1.0 - agility) * 3.5 * clampf(speed * 2.0, 0.3, 1.0)
 	var rock := (torque_r - torque_l) / MAX_CRANK_TORQUE * 0.5
 	var balance := (1.0 - agility) * 12.0 * steer_in  # steer into the fall
 	var lean_acc := spring * (lean_eq - lean) - damp * lean_vel \
 		+ topple * sin(lean) + wobble + rock - balance
 	# feet-down save: below ~4 km/h a planted foot catches big leans
 	foot_down = false
-	var feet := 1.0 - clampf(speed / 1.2, 0.0, 1.0)
+	var feet := 0.0 if airborne else 1.0 - clampf(speed / 1.2, 0.0, 1.0)
 	if feet > 0.0 and absf(lean) > 0.25:
 		foot_down = true
 		lean_acc += -(lean - 0.25 * signf(lean)) * 60.0 * feet - lean_vel * 10.0 * feet
 	lean_vel += lean_acc * dt
 	lean += lean_vel * dt
 
-	if absf(lean) > 1.1:
+	if not airborne and absf(lean) > 1.1:
 		_crash("WENT DOWN — buried it past the point of no return")
 		return
 
@@ -190,36 +263,88 @@ func _physics_process(dt: float) -> void:
 	var yaw_rate := yaw_steer + speed * 0.25 * tan(lean)
 	var fishtail := randf_range(-1.0, 1.0) * agility * 0.25 if skid else 0.0  # visual yaw noise, not grip-checked
 
-	# friction circle: cornering + braking share grip
-	var lat_a := yaw_rate * speed
-	var grip := MU * GRAV * (0.55 if skid else 1.0)
-	var total_a := sqrt(lat_a * lat_a + accel * accel)
-	if total_a > grip * 1.3 and speed > 3.0:
-		_crash("SLIDEOUT — asked for more grip than the tires have")
-		return
-	elif total_a > grip:
-		speed *= 1.0 - clampf((total_a - grip) / grip, 0.0, 0.4) * 2.0 * dt
+	if airborne:
+		yaw_rate *= AIR_AUTHORITY
+	else:
+		# friction circle: cornering + braking share grip
+		var lat_a := yaw_rate * speed
+		var grip := MU * GRAV * (0.55 if skid else 1.0)
+		var total_a := sqrt(lat_a * lat_a + accel * accel)
+		if total_a > grip * 1.3 and speed > 3.0:
+			_crash("SLIDEOUT — asked for more grip than the tires have")
+			return
+		elif total_a > grip:
+			speed *= 1.0 - clampf((total_a - grip) / grip, 0.0, 0.4) * 2.0 * dt
 	yaw -= (yaw_rate + fishtail) * dt
 
 	# ---------- move ----------
 	rotation.y = yaw
+	var prev_y := position.y
 	position += forward_dir() * speed * dt
-	for box in obstacles:
-		var cx := clampf(position.x, box.position.x, box.end.x)
-		var cz := clampf(position.z, box.position.z, box.end.z)
-		var dx := position.x - cx
-		var dz := position.z - cz
-		var d2 := dx * dx + dz * dz
-		if d2 < 0.36:
-			if speed > 3.0:
-				_crash("CRASH — clipped a car")
-				return
-			var d := sqrt(maxf(d2, 0.0001))
-			position.x = cx + dx / d * 0.6
-			position.z = cz + dz / d * 0.6
-			speed = 0.0
+	if position.y < 1.5:
+		for box in obstacles:
+			var cx := clampf(position.x, box.position.x, box.end.x)
+			var cz := clampf(position.z, box.position.z, box.end.z)
+			var dx := position.x - cx
+			var dz := position.z - cz
+			var d2 := dx * dx + dz * dz
+			if d2 < 0.36:
+				if speed > 3.0:
+					_crash("CRASH — clipped a car")
+					return
+				var d := sqrt(maxf(d2, 0.0001))
+				position.x = cx + dx / d * 0.6
+				position.z = cz + dz / d * 0.6
+				speed = 0.0
 
+	# ---------- vertical ----------
+	var land := _ground(position)
+	var lh: float = land["h"]
+	if airborne:
+		vy -= GRAV * (AIR_FALL_G if vy < 0.0 else 1.0) * dt
+		position.y += vy * dt
+		if position.y <= lh and not _touchdown(land):
+			return
+	elif prev_y + vy * dt - 0.5 * GRAV * dt * dt > lh:
+		# ground fell away faster than gravity can pull us onto it
+		airborne = true
+		_coyote = COYOTE
+		position.y = prev_y + vy * dt
+		vy -= GRAV * dt
+	elif lh - prev_y > speed * dt * MAX_GRADE + 0.05:
+		# a step that steep is the face of a lip, not a slope you can ride up
+		if speed > 3.0:
+			_crash("SLAMMED — straight into the lip")
+			return
+		speed = 0.0
+		vy = 0.0
+	else:
+		vy = (lh - prev_y) / dt
+		position.y = lh
+
+	var pitch_to := atan2(vy, maxf(speed, 2.0)) if airborne else atan(grade) - 0.14 * crouch * _preload_bf
+	_pitch = lerpf(_pitch, pitch_to, 1.0 - exp(-12.0 * dt))
 	_update_visuals(dt)
+
+
+## Resolve a landing: crash if out of shape, else redirect velocity along the slope.
+func _touchdown(land: Dictionary) -> bool:
+	var n: Vector3 = land["normal"]
+	var fwd := forward_dir()
+	var grade := -(n.x * fwd.x + n.z * fwd.z) / maxf(n.y, 0.05)
+	var v := fwd * speed + Vector3(0, vy, 0)
+	var mismatch := absf(atan2(vy, maxf(speed, 2.0)) - atan(grade))
+	if speed > 6.0 and (mismatch > LAND_CONE or absf(lean) > LAND_ROLL or -v.dot(n) > LAND_VN_MAX):
+		_crash("CASED IT — landed way out of shape")
+		return false
+	var down_slope := (fwd - n * fwd.dot(n)).normalized()
+	var align := clampf(1.0 - (mismatch - LAND_FREE) / (LAND_CONE - LAND_FREE), 0.0, 1.0)
+	speed = maxf(v.dot(down_slope) * lerpf(LAND_KEEP_MIN, 1.0, align), 0.0)
+	position.y = land["h"]
+	vy = 0.0
+	airborne = false
+	lean_vel *= 0.5
+	return true
 
 
 func _crash(kind: String) -> void:
@@ -348,6 +473,8 @@ func _build_visuals() -> void:
 
 func _update_visuals(dt: float) -> void:
 	chassis.rotation.z = -lean
+	chassis.rotation.x = _pitch
+	chassis.position.y = -0.16 * crouch
 	_wheel_angle += speed / WHEEL_R * dt
 	_steer_pivot.rotation.y = steer
 	_wheel_f.rotation.x = _wheel_angle

@@ -11,16 +11,30 @@ const WHEEL_R := 0.35
 const WHEELBASE := 1.05
 const COM_HEIGHT := 1.05
 const CG_FRONT_DIST := 0.58       # horizontal dist, front contact patch -> under-CoM
-const GEAR_RATIO := 2.6
+const GEAR_RATIO := 4.0
 const CRANK_INERTIA := 0.35
-const MAX_CRANK_TORQUE := 150.0   # N.m per foot, mid-stroke — 1-2 strokes should get you going
-const MAX_CADENCE := 13.0         # rad/s the legs can push (~125 rpm)
-const CDA := 0.45
+const MAX_CRANK_TORQUE := 24.0    # drive scale per foot at mid-stroke, full legs
+const MAX_CADENCE := 12.6         # rad/s the legs can push (~120 rpm)
+const CADENCE_FADE := 3.0         # torque holds up through mid cadence, folds near the top
+const PEDAL_FLOOR := 0.24         # credit for a slightly early or late pull
+const MASH_FLOOR := 0.05          # what's left of that floor with both triggers buried
+const UPSTROKE_FIGHT := 0.70      # how hard a leg on the up-stroke pushes back
+const AUTO_PEDAL_SHAPE := 0.44    # steady stroke the accessibility toggle pays out
+const CDA := 0.40
 const RHO := 1.225
 const CRR := 0.006
 const BRAKE_FRONT := 7.0          # m/s^2 demand at full pull
 const BRAKE_REAR := 4.0
 const MU := 1.1                   # tire grip
+const GRIP_CRASH := 1.55          # multiple of grip that ends the slide in a crash
+const SCRUB_RATE := 3.0           # how fast speed bleeds once past grip
+const HANDLING := 1.0             # scales peak turn authority — upgrade hook
+const STEER_LAT_BUDGET := 10.0    # m/s^2 of cornering the bars alone may ask for
+const MAX_STEER_LOW := 0.55       # rad of lock available at walking pace
+const STEER_RISE := 0.22          # s from centre to full deflection
+const STEER_RETURN := 0.10        # s back to centre
+const LEAN_CARVE := 0.55          # share of the lean's turn the tires actually carve
+const WALL_BACKOFF := 0.8         # m shoved clear of a face too steep to ride
 const AIR_AUTHORITY := 0.3        # fraction of turn rate you keep off the ground
 const AIR_DRAG_MULT := 0.5        # tucked in the air
 const AIR_FALL_G := 1.7           # snappier arc past the apex
@@ -47,6 +61,8 @@ var yaw := 0.0
 var lean := 0.0                   # + = leaning right
 var lean_vel := 0.0
 var steer := 0.0                  # + = steering right
+var steer_cmd := 0.0              # slew-limited rider input behind `steer`
+var auto_pedal := false           # accessibility: hold a trigger, skip the timing
 var crank_phase := 0.0            # 0 = right pedal at top
 var crank_speed := 0.0
 var cadence := 0.0                # smoothed, for HUD
@@ -65,6 +81,7 @@ var crouch := 0.0                 # 0..1 preload compression, for visuals
 
 var _prev_rt := 0.0
 var _prev_lt := 0.0
+var _prev_auto := false
 var _crash_timer := 0.0
 var _wobble_t := 0.0
 var _preload_t := 0.0
@@ -108,6 +125,7 @@ func reset_to(pos: Vector3) -> void:
 	lean = 0.0
 	lean_vel = 0.0
 	steer = 0.0
+	steer_cmd = 0.0
 	crank_speed = 0.0
 	cadence = 0.0
 	vy = 0.0
@@ -132,6 +150,12 @@ func _physics_process(dt: float) -> void:
 		message_t -= dt
 		if message_t <= 0.0:
 			message = ""
+
+	var auto_held := Input.is_action_pressed("auto_pedal")
+	if auto_held and not _prev_auto:
+		auto_pedal = not auto_pedal
+		_flash("AUTO-PEDAL ON" if auto_pedal else "AUTO-PEDAL OFF")
+	_prev_auto = auto_held
 
 	if state == CRASHED:
 		_crash_timer -= dt
@@ -184,10 +208,20 @@ func _physics_process(dt: float) -> void:
 
 	# ---------- drivetrain ----------
 	var wheel_crank := speed / WHEEL_R / GEAR_RATIO  # crank speed if clutch engaged
-	var leg_factor := clampf(1.0 - crank_speed / MAX_CADENCE, 0.0, 1.0)
-	var torque_r := rt * maxf(0.3, sin(crank_phase)) * MAX_CRANK_TORQUE * leg_factor  # 0.3 floor: forgiving of mistimed mashes
-	var torque_l := lt * maxf(0.3, sin(crank_phase + PI)) * MAX_CRANK_TORQUE * leg_factor
-	var crank_torque := torque_r + torque_l
+	var leg_factor := 1.0 - pow(clampf(crank_speed / MAX_CADENCE, 0.0, 1.0), CADENCE_FADE)
+	var torque_r := 0.0
+	var torque_l := 0.0
+	if auto_pedal:
+		var steady := maxf(rt, lt) * AUTO_PEDAL_SHAPE * 0.5 * MAX_CRANK_TORQUE * leg_factor
+		torque_r = steady
+		torque_l = steady
+	else:
+		# burying both triggers puts both legs on the pedals at once: the mistiming
+		# credit collapses and each up-stroke leg shoves back against the other
+		var fl := lerpf(PEDAL_FLOOR, MASH_FLOOR, minf(rt, lt))
+		torque_r = rt * _pedal_shape(sin(crank_phase), fl) * MAX_CRANK_TORQUE * leg_factor
+		torque_l = lt * _pedal_shape(sin(crank_phase + PI), fl) * MAX_CRANK_TORQUE * leg_factor
+	var crank_torque := maxf(torque_r + torque_l, 0.0)
 	if (rt > 0.7 and _prev_rt <= 0.7 and torque_r > 5.0) \
 			or (lt > 0.7 and _prev_lt <= 0.7 and torque_l > 5.0):
 		crank_torque += 60.0 * leg_factor  # launch kick on a fresh hard pull
@@ -195,8 +229,8 @@ func _physics_process(dt: float) -> void:
 	_prev_rt = rt
 	_prev_lt = lt
 	var drive_force := 0.0
-	if not airborne and crank_torque > 0.0 and crank_speed >= wheel_crank - 0.01:
-		crank_speed = wheel_crank  # clutch locked to wheel
+	if not airborne and crank_torque > 0.0:
+		crank_speed = wheel_crank  # pedalling forward keeps the chain taut
 		drive_force = crank_torque * GEAR_RATIO / WHEEL_R
 	else:  # freewheeling: legs spin the cranks up freely
 		crank_speed += crank_torque / CRANK_INERTIA * dt
@@ -242,9 +276,19 @@ func _physics_process(dt: float) -> void:
 	speed = maxf(speed + accel * dt, 0.0)
 
 	# ---------- steering / lean ----------
+	# Slew the raw input first. A keyboard tap is a step function, and a step
+	# straight into the friction circle at speed is an instant slideout.
+	if steer_in * steer_cmd < 0.0:
+		steer_cmd = move_toward(steer_cmd, 0.0, dt / STEER_RETURN)  # unwind before crossing over
+	else:
+		var slew := STEER_RISE if absf(steer_in) > absf(steer_cmd) else STEER_RETURN
+		steer_cmd = move_toward(steer_cmd, steer_in, dt / slew)
+
 	var agility := clampf(speed / 6.0, 0.0, 1.0)
-	var max_steer := lerpf(0.55, 0.07, clampf(speed / 11.0, 0.0, 1.0))  # bars barely turn at speed; lean does the work
-	steer = move_toward(steer, steer_in * max_steer, (5.0 + 6.0 * agility) * dt)
+	# the bars may only ask for a fixed lateral budget, so lock shrinks as speed^2
+	var max_steer := HANDLING * minf(MAX_STEER_LOW,
+		atan(STEER_LAT_BUDGET * WHEELBASE / maxf(speed * speed, 1.0)))
+	steer = move_toward(steer, steer_cmd * max_steer, (5.0 + 6.0 * agility) * dt)
 	var yaw_steer := speed * tan(steer) / WHEELBASE
 	var lean_eq := atan(yaw_steer * speed / GRAV)
 
@@ -254,7 +298,7 @@ func _physics_process(dt: float) -> void:
 	_wobble_t += dt
 	var wobble := 0.0 if airborne else sin(_wobble_t * 7.3) * sin(_wobble_t * 3.1) * (1.0 - agility) * 3.5 * clampf(speed * 2.0, 0.3, 1.0)
 	var rock := (torque_r - torque_l) / MAX_CRANK_TORQUE * 0.5
-	var balance := (1.0 - agility) * 12.0 * steer_in  # steer into the fall
+	var balance := (1.0 - agility) * 12.0 * steer_cmd  # steer into the fall
 	var lean_acc := spring * (lean_eq - lean) - damp * lean_vel \
 		+ topple * sin(lean) + wobble + rock - balance
 	# feet-down save: below ~4 km/h a planted foot catches big leans
@@ -271,8 +315,9 @@ func _physics_process(dt: float) -> void:
 		_crash("WENT DOWN — buried it past the point of no return")
 		return
 
-	# banking carves the turn beyond what the bars allow
-	var yaw_rate := yaw_steer + speed * 0.25 * tan(lean)
+	# banking carves the turn beyond what the bars allow, but the same lean buys
+	# less yaw the faster you go — speed costs handling
+	var yaw_rate := yaw_steer + LEAN_CARVE * GRAV * tan(lean) / maxf(speed, 4.0)
 	var fishtail := randf_range(-1.0, 1.0) * agility * 0.25 if skid else 0.0  # visual yaw noise, not grip-checked
 
 	var grip_frac := 0.0
@@ -282,14 +327,14 @@ func _physics_process(dt: float) -> void:
 		# friction circle: cornering + braking share grip
 		var lat_a := yaw_rate * speed
 		var grip := MU * GRAV * (0.55 if skid else 1.0)
-		var grip_cap := grip * 1.3
+		var grip_cap := grip * GRIP_CRASH
 		var total_a := sqrt(lat_a * lat_a + accel * accel)
-		grip_frac = clampf((total_a / grip_cap - 0.7) / 0.3, 0.0, 1.0)
+		grip_frac = clampf((total_a - grip) / (grip_cap - grip), 0.0, 1.0)
 		if total_a > grip_cap and speed > 3.0:
 			_crash("SLIDEOUT — asked for more grip than the tires have")
 			return
 		elif total_a > grip:
-			speed *= 1.0 - clampf((total_a - grip) / grip, 0.0, 0.4) * 2.0 * dt
+			speed *= 1.0 - clampf((total_a - grip) / grip, 0.0, GRIP_CRASH - 1.0) * SCRUB_RATE * dt
 	yaw -= (yaw_rate + fishtail) * dt
 
 	# ---------- move ----------
@@ -337,6 +382,9 @@ func _physics_process(dt: float) -> void:
 			return
 		speed = 0.0
 		vy = 0.0
+		position -= forward_dir() * WALL_BACKOFF  # off the face, or you wedge there
+		position.y = _ground(position)["h"]
+		_flash("Too steep to ride up")
 	else:
 		vy = (lh - prev_y) / dt
 		position.y = lh
@@ -345,6 +393,13 @@ func _physics_process(dt: float) -> void:
 	_pitch = lerpf(_pitch, pitch_to, 1.0 - exp(-12.0 * dt))
 	danger = maxf(maxf(grip_frac, endo_frac), maxf(lean_frac, land_frac))
 	_update_visuals(dt)
+
+
+## Drive multiplier for one pedal. `s` is the sine of that pedal's crank angle,
+## positive through the down-stroke. `fl` is the mistiming credit — past it the
+## leg is shoving the crank backwards and the stroke goes negative.
+func _pedal_shape(s: float, fl: float) -> float:
+	return maxf(s, fl + minf(s, 0.0) * UPSTROKE_FIGHT)
 
 
 ## Resolve a landing: crash if out of shape, else redirect velocity along the slope.

@@ -4,16 +4,23 @@ extends SceneTree
 var _bike: Node3D
 
 func _rider_balance() -> void:
-	# simulated rider: steer into the fall, gentle like a human
+	# simulated rider: steer into the fall, gentle like a human. Only below
+	# 6 m/s, where the balance term still has authority — above that the bike
+	# self-centres and the same reflex banks it into a permanent turn.
 	Input.action_release("steer_left")
 	Input.action_release("steer_right")
-	if _bike.lean > 0.04:
-		Input.action_press("steer_right", clampf(_bike.lean * 1.2, 0.0, 0.6))
-	elif _bike.lean < -0.04:
-		Input.action_press("steer_left", clampf(-_bike.lean * 1.2, 0.0, 0.6))
+	if _bike.speed > 6.0:
+		return
+	var want: float = _bike.lean * 1.2 + _bike.lean_vel * 0.2
+	if want > 0.04:
+		Input.action_press("steer_right", clampf(want, 0.0, 0.6))
+	elif want < -0.04:
+		Input.action_press("steer_left", clampf(-want, 0.0, 0.6))
 
-func _pedal_mash(t: float) -> void:
-	var right := int(t * 3.0) % 2 == 0
+## Skilled rider: pushes whichever pedal is on its down-stroke. Fixed-rate
+## mashing is covered in test_tune.gd.
+func _pedal_mash(_t: float) -> void:
+	var right := sin(_bike.crank_phase) > 0.0
 	Input.action_press("pedal_right" if right else "pedal_left", 1.0)
 	Input.action_release("pedal_left" if right else "pedal_right")
 
@@ -29,7 +36,7 @@ func _init() -> void:
 	var dt := 1.0 / 60.0
 	var t := 0.0
 
-	print("--- sprint: mash 3 Hz/side + rider balance ---")
+	print("--- sprint: crank-synced alternation + rider balance ---")
 	for i in 60 * 20:
 		t += dt
 		_pedal_mash(t)

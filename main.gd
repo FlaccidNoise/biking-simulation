@@ -48,7 +48,7 @@ void fragment() {
 """
 
 # --- camera feel. FOV is the primary speed cue; distance and vignette only trim it. ---
-const CAM_SPEED_REF := 14.0       # m/s the speed cues normalise to (flat top speed ~11)
+const CAM_SPEED_REF := 16.0       # m/s the speed cues normalise to (flat sprint top ~15.2)
 const FOV_BASE := 72.0
 const FOV_KICK := 16.0
 const FOV_TAU_WIDEN := 0.12       # asymmetric: opens fast, eases shut
@@ -61,11 +61,11 @@ const CAM_LEAD_REST := 2.0
 const CAM_LEAD_FAST := 5.0
 const CAM_LEAD_TURN := 2.2        # metres of lateral lead per rad/s of yaw
 const BLUR_PULSE := 0.25
-const BLUR_SPEED_MIN := 8.0
+const BLUR_SPEED_MIN := 10.0
 const SHAKE_DECAY := 0.3
 const SHAKE_LAND_MAX := 0.12      # m, at LAND_VN_MAX sink rate
 const SHAKE_SKID := 0.045
-const STREAK_SPEED_MIN := 9.0
+const STREAK_SPEED_MIN := 11.0
 const STREAK_MAX := 36
 const RUMBLE_WEAK_MAX := 0.6      # weak motor at danger = 1
 const RUMBLE_PULSE_DECAY := 0.25  # s for a rumble spike to fade
@@ -73,7 +73,7 @@ const RUMBLE_PULSE_DECAY := 0.25  # s for a rumble spike to fade
 # --- audio. Tire and wind are the bed; everything else is an event on top. ---
 const SILENT_DB := -80.0
 const TIRE_LEVEL := 0.55          # linear, reached at TIRE_SPEED_REF
-const TIRE_SPEED_REF := 12.0
+const TIRE_SPEED_REF := 15.0
 const TIRE_PITCH_RISE := 0.25
 const TIRE_TAU := 0.08            # leaving the ground fades the tire, never cuts it
 const WIND_LEVEL := 0.5
@@ -119,7 +119,7 @@ const TRAFFIC_LANES := [
 ]
 const PASSBY_NEAR := 1.3          # m from the car body, measured off the AABB
 const PASSBY_REARM := 3.0
-const PASSBY_REL_SPEED := 6.0
+const PASSBY_REL_SPEED := 5.0
 const PASSBY_RUMBLE := 0.25
 
 # Rideable street furniture, past the cone slalom (which ends at z=-176).
@@ -337,7 +337,7 @@ func _update_camera(dt: float) -> void:
 	_cam_lead = _cam_lead.lerp(lead, 1.0 - exp(-6.0 * dt))
 	cam.look_at(pivot + _cam_lead)
 
-	var vig := smoothstep(6.0, CAM_SPEED_REF, speed) * 0.5
+	var vig := smoothstep(8.0, CAM_SPEED_REF, speed) * 0.5
 	vignette_rect.visible = vig > 0.003
 	if vignette_rect.visible:
 		vignette_mat.set_shader_parameter("strength", vig)
@@ -820,5 +820,5 @@ func _build_hud() -> void:
 	msg_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 
 	var help := _hud_label(root, Vector2(20, 640), 16)
-	help.text = "LT/RT pedal (L/R arrows)  ·  LB rear / RB front brake (Z/X)  ·  stick steer (A/D)  ·  hold A / Space to preload, release to jump  ·  R restart"
+	help.text = "LT/RT pedal (L/R arrows)  ·  LB rear / RB front brake (Z/X)  ·  stick steer (A/D)  ·  hold A / Space to preload, release to jump  ·  P / D-pad up auto-pedal  ·  R restart"
 	help.modulate = Color(1, 1, 1, 0.7)

@@ -70,6 +70,31 @@ const STREAK_MAX := 36
 const RUMBLE_WEAK_MAX := 0.6      # weak motor at danger = 1
 const RUMBLE_PULSE_DECAY := 0.25  # s for a rumble spike to fade
 
+# --- audio. Tire and wind are the bed; everything else is an event on top. ---
+const SILENT_DB := -80.0
+const TIRE_LEVEL := 0.55          # linear, reached at TIRE_SPEED_REF
+const TIRE_SPEED_REF := 12.0
+const TIRE_PITCH_RISE := 0.25
+const TIRE_TAU := 0.08            # leaving the ground fades the tire, never cuts it
+const WIND_LEVEL := 0.5
+const WIND_AIR_MULT := 1.25       # nothing between you and it up there
+const SKID_LEVEL := 0.6
+const SKID_ATTACK := 0.02
+const SKID_RELEASE := 0.15
+const TICK_LEVEL := 0.35
+const TICK_PER_M := 2.5           # freewheel pawl ticks per metre rolled
+const TICK_COAST_GAP := 0.5       # rad/s the wheel must lead the cranks by. crank_speed trails
+                                  # speed by a physics step, so a sprint shows a gap up to 0.11;
+                                  # coasting passes 0.4 within 0.1 s. Anything tighter ticks
+                                  # through the sprint.
+const CHIRP_LEVEL := 0.7
+const CHIRP_ON := 0.6             # danger crossing that fires the telegraph
+const CHIRP_OFF := 0.4            # ... and the one that rearms it
+const THUD_LEVEL := 0.8
+const POP_LEVEL := 0.5
+const POP_VY_MIN := 1.5           # vertical kick that means a jump, not a ramp launch
+const CRASH_LEVEL := 0.9
+
 # Rideable street furniture, past the cone slalom (which ends at z=-176).
 # "ramp" is a linear wedge, h=0 at z_base rising to h at z_lip; "roll" is a
 # sine field. Rider travels -Z, so it meets the higher z first.
@@ -102,6 +127,21 @@ var _shake := 0.0
 var _shake_phase := 0.0
 var _rumble_pulse := 0.0          # strong-motor spike, decays
 var _prev_danger := 0.0
+
+var snd_tire: AudioStreamPlayer
+var snd_wind: AudioStreamPlayer
+var snd_skid: AudioStreamPlayer
+var snd_tick: AudioStreamPlayer
+var snd_chirp: AudioStreamPlayer
+var snd_thud: AudioStreamPlayer
+var snd_crash: AudioStreamPlayer
+var snd_pop: AudioStreamPlayer
+
+var _tire_gain := 0.0
+var _wind_gain := 0.0
+var _skid_gain := 0.0
+var _tick_t := 0.0                # countdown to the next freewheel click
+var _chirp_armed := true
 
 var speed_label: Label
 var cadence_label: Label
@@ -173,6 +213,7 @@ func _ready() -> void:
 	vignette_mat = vignette_rect.material as ShaderMaterial
 
 	_build_hud()
+	_build_audio()
 
 
 func _process(dt: float) -> void:
@@ -181,6 +222,7 @@ func _process(dt: float) -> void:
 		_cam_pos = start_pos + Vector3(0, CAM_RISE_REST + 1.4, CAM_DIST_REST)  # don't fly back
 
 	_update_camera(dt)
+	_update_audio(dt)
 	_update_rumble(dt)
 
 	# HUD
@@ -224,13 +266,21 @@ func _update_camera(dt: float) -> void:
 	_cam_pos.y = lerpf(_cam_pos.y, desired.y, 1.0 - exp(-2.5 * dt))
 	_cam_pos.y = maxf(_cam_pos.y, ground_height(_cam_pos)["h"] + 0.8)
 
-	# terrain punctuation: blur pulse on both air transitions, shake on touchdown
+	# terrain punctuation: blur pulse on both air transitions, shake and thud on
+	# touchdown, pop on the way up. Lives here because this is the only place
+	# that holds the transition and the sink rate that came with it.
 	if bike.airborne != _was_airborne:
 		if speed > BLUR_SPEED_MIN:
 			_blur_t = BLUR_PULSE
-		if not bike.airborne:
-			_shake = maxf(_shake, clampf(absf(_prev_vy) / 8.0, 0.0, 1.0) * SHAKE_LAND_MAX)
+		if bike.airborne:
+			if bike.vy > POP_VY_MIN:
+				snd_pop.play()  # a jump, not a ramp launch
+		else:
+			var sink := clampf(absf(_prev_vy) / 8.0, 0.0, 1.0)
+			_shake = maxf(_shake, sink * SHAKE_LAND_MAX)
 			_rumble_pulse = maxf(_rumble_pulse, 0.3)
+			snd_thud.volume_db = _db(THUD_LEVEL * maxf(sink, 0.2))
+			snd_thud.play()
 		_was_airborne = bike.airborne
 	_prev_vy = bike.vy
 	if bike.skid:
@@ -275,8 +325,77 @@ func _update_rumble(dt: float) -> void:
 		Input.start_joy_vibration(0, d * RUMBLE_WEAK_MAX, _rumble_pulse, 0.08)
 
 
+## Speed drives the bed; the rest fire on state changes. Gains ramp in linear
+## amplitude and convert once at the end — ramping decibels crawls at the quiet
+## end and lurches at the loud end.
+func _update_audio(dt: float) -> void:
+	var speed: float = bike.speed
+	var fast := clampf(speed / CAM_SPEED_REF, 0.0, 1.0)
+
+	var tire_to := 0.0 if bike.airborne else TIRE_LEVEL * clampf(speed / TIRE_SPEED_REF, 0.0, 1.0)
+	_tire_gain = lerpf(_tire_gain, tire_to, 1.0 - exp(-dt / TIRE_TAU))
+	snd_tire.volume_db = _db(_tire_gain)
+	snd_tire.pitch_scale = 1.0 + TIRE_PITCH_RISE * fast
+
+	var wind_to := WIND_LEVEL * fast * fast * (WIND_AIR_MULT if bike.airborne else 1.0)
+	_wind_gain = lerpf(_wind_gain, wind_to, 1.0 - exp(-4.0 * dt))
+	snd_wind.volume_db = _db(_wind_gain)
+
+	var skid_to := SKID_LEVEL * clampf(speed / 6.0, 0.0, 1.0) if bike.skid else 0.0
+	var skid_tau := SKID_ATTACK if skid_to > _skid_gain else SKID_RELEASE
+	_skid_gain = lerpf(_skid_gain, skid_to, 1.0 - exp(-dt / skid_tau))
+	snd_skid.volume_db = _db(_skid_gain)
+
+	# freewheel pawls: the wheel has to be outrunning the cranks
+	var wheel_crank: float = speed / BikeScript.WHEEL_R / BikeScript.GEAR_RATIO
+	_tick_t -= dt
+	if speed > 1.0 and bike.crank_speed < wheel_crank - TICK_COAST_GAP:
+		if _tick_t <= 0.0:
+			_tick_t = 1.0 / clampf(speed * TICK_PER_M, 4.0, 45.0)
+			snd_tick.volume_db = _db(TICK_LEVEL * clampf(speed / 8.0, 0.35, 1.0))
+			snd_tick.play()
+	else:
+		_tick_t = 0.0
+
+	if bike.danger > CHIRP_ON and _chirp_armed:
+		_chirp_armed = false
+		snd_chirp.play()
+	elif bike.danger < CHIRP_OFF:
+		_chirp_armed = true
+
+
 func _on_bike_crashed(_kind: String) -> void:
 	_rumble_pulse = 1.0
+	snd_crash.play()
+
+
+## The three beds run from boot and are mixed with volume alone, so none of them
+## has to restart mid-ride and none can be caught part-way through a loop.
+func _build_audio() -> void:
+	snd_tire = _player("tire_loop", true)
+	snd_wind = _player("wind_loop", true)
+	snd_skid = _player("skid_loop", true)
+	snd_tick = _player("freewheel", false)
+	snd_chirp = _player("chirp", false)
+	snd_thud = _player("thud", false)
+	snd_crash = _player("crash", false)
+	snd_pop = _player("pop", false)
+	snd_chirp.volume_db = _db(CHIRP_LEVEL)
+	snd_crash.volume_db = _db(CRASH_LEVEL)
+	snd_pop.volume_db = _db(POP_LEVEL)
+
+
+func _player(file: String, bed: bool) -> AudioStreamPlayer:
+	var p := AudioStreamPlayer.new()
+	p.stream = load("res://assets/audio/%s.wav" % file)
+	p.volume_db = SILENT_DB
+	p.autoplay = bed
+	add_child(p)
+	return p
+
+
+func _db(gain: float) -> float:
+	return linear_to_db(gain) if gain > 0.0001 else SILENT_DB
 
 
 ## Full-rect shader pass on its own CanvasLayer. Negative order keeps it under the HUD.

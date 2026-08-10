@@ -17,6 +17,55 @@ void fragment() {
 }
 """
 
+const VIGNETTE_SHADER := """
+shader_type canvas_item;
+uniform float strength : hint_range(0.0, 1.0) = 0.0;
+void fragment() {
+	// aspect-correct, then normalise so r = 1 at the corners on any viewport
+	float aspect = SCREEN_PIXEL_SIZE.y / SCREEN_PIXEL_SIZE.x;
+	vec2 d = (SCREEN_UV - vec2(0.5)) * vec2(aspect, 1.0);
+	float r = length(d) / length(vec2(0.5 * aspect, 0.5));
+	COLOR = vec4(0.0, 0.0, 0.0, smoothstep(0.45, 1.0, r) * strength);
+}
+"""
+
+# Radial smear from screen centre. Pulsed only — always-on blur reads as mud, not speed.
+const RADIAL_BLUR_SHADER := """
+shader_type canvas_item;
+uniform sampler2D screen_texture : hint_screen_texture, repeat_disable, filter_linear_mipmap;
+uniform float amount : hint_range(0.0, 1.0) = 0.0;
+const float MAX_OFFSET = 0.055;
+void fragment() {
+	vec2 dir = SCREEN_UV - vec2(0.5);
+	vec3 acc = vec3(0.0);
+	for (int i = 0; i < 8; i++) {
+		acc += textureLod(screen_texture, SCREEN_UV - dir * (float(i) / 7.0 * amount * MAX_OFFSET), 0.0).rgb;
+	}
+	COLOR = vec4(acc * 0.125, smoothstep(0.10, 0.55, length(dir)) * amount);
+}
+"""
+
+# --- camera feel. FOV is the primary speed cue; distance and vignette only trim it. ---
+const CAM_SPEED_REF := 14.0       # m/s the speed cues normalise to (flat top speed ~11)
+const FOV_BASE := 72.0
+const FOV_KICK := 16.0
+const FOV_TAU_WIDEN := 0.12       # asymmetric: opens fast, eases shut
+const FOV_TAU_NARROW := 0.35
+const CAM_DIST_REST := 7.0
+const CAM_DIST_FAST := 5.2        # tightens with speed — never pull back against the FOV kick
+const CAM_RISE_REST := 2.6
+const CAM_RISE_FAST := 2.15
+const CAM_LEAD_REST := 2.0
+const CAM_LEAD_FAST := 5.0
+const CAM_LEAD_TURN := 2.2        # metres of lateral lead per rad/s of yaw
+const BLUR_PULSE := 0.25
+const BLUR_SPEED_MIN := 8.0
+const SHAKE_DECAY := 0.3
+const SHAKE_LAND_MAX := 0.12      # m, at LAND_VN_MAX sink rate
+const SHAKE_SKID := 0.045
+const STREAK_SPEED_MIN := 9.0
+const STREAK_MAX := 36
+
 # Rideable street furniture, past the cone slalom (which ends at z=-176).
 # "ramp" is a linear wedge, h=0 at z_base rising to h at z_lip; "roll" is a
 # sine field. Rider travels -Z, so it meets the higher z first.
@@ -31,6 +80,22 @@ const TERRAIN := [
 var bike: Node3D
 var cam: Camera3D
 var start_pos := Vector3(0, 0, 10)
+
+var vignette_rect: ColorRect
+var vignette_mat: ShaderMaterial
+var blur_rect: ColorRect
+var blur_mat: ShaderMaterial
+var streaks: GPUParticles3D
+
+var _cam_pos := Vector3.ZERO      # chase position before shake is added
+var _cam_lead := Vector3.ZERO     # damped look-ahead offset from the bike
+var _yaw_rate := 0.0
+var _prev_yaw := 0.0
+var _prev_vy := 0.0               # last frame's vy — bike zeroes it on touchdown
+var _was_airborne := false
+var _blur_t := 0.0
+var _shake := 0.0
+var _shake_phase := 0.0
 
 var speed_label: Label
 var cadence_label: Label
@@ -89,9 +154,16 @@ func _ready() -> void:
 	add_child(bike)
 
 	cam = Camera3D.new()
-	cam.fov = 70.0
-	cam.position = start_pos + Vector3(0, 3, 8)
+	cam.fov = FOV_BASE
+	cam.position = start_pos + Vector3(0, CAM_RISE_REST + 1.4, CAM_DIST_REST)
 	add_child(cam)
+	_cam_pos = cam.position
+	_build_streaks()
+
+	blur_rect = _fx_layer(-2, RADIAL_BLUR_SHADER)
+	blur_mat = blur_rect.material as ShaderMaterial
+	vignette_rect = _fx_layer(-1, VIGNETTE_SHADER)
+	vignette_mat = vignette_rect.material as ShaderMaterial
 
 	_build_hud()
 
@@ -99,14 +171,9 @@ func _ready() -> void:
 func _process(dt: float) -> void:
 	if Input.is_action_just_pressed("restart"):
 		bike.reset_to(start_pos)
+		_cam_pos = start_pos + Vector3(0, CAM_RISE_REST + 1.4, CAM_DIST_REST)  # don't fly back
 
-	# chase cam
-	var fwd: Vector3 = bike.forward_dir()
-	var target: Vector3 = bike.position + Vector3(0, 1.4, 0)
-	var desired := target - fwd * 7.0 + Vector3(0, 2.6, 0)
-	cam.position = cam.position.lerp(desired, 1.0 - exp(-5.0 * dt))
-	cam.look_at(target + fwd * 2.0)
-	cam.fov = lerpf(cam.fov, 70.0 + minf(bike.speed, 22.0) * 0.9, 1.0 - exp(-3.0 * dt))
+	_update_camera(dt)
 
 	# HUD
 	speed_label.text = "%3.0f km/h" % (bike.speed * 3.6)
@@ -121,6 +188,123 @@ func _process(dt: float) -> void:
 	front_light.color = Color(1, 0.2, 0.1) if Input.get_action_strength("brake_front") > 0.1 else Color(0.3, 0.12, 0.1)
 	msg_label.text = bike.message
 	msg_label.modulate.a = clampf(bike.message_t, 0.0, 1.0)
+
+
+func _update_camera(dt: float) -> void:
+	var speed: float = bike.speed
+	var fast := clampf(speed / CAM_SPEED_REF, 0.0, 1.0)
+	var fwd: Vector3 = bike.forward_dir()
+	var right := fwd.cross(Vector3.UP)
+
+	# +ve = turning right; bike.gd subtracts the turn rate from yaw
+	var d_yaw := -wrapf(bike.yaw - _prev_yaw, -PI, PI) / maxf(dt, 0.0001)
+	_prev_yaw = bike.yaw
+	_yaw_rate = lerpf(_yaw_rate, d_yaw, 1.0 - exp(-8.0 * dt))
+
+	var fov_to := FOV_BASE + FOV_KICK * fast
+	var fov_tau := FOV_TAU_WIDEN if fov_to > cam.fov else FOV_TAU_NARROW
+	cam.fov = lerpf(cam.fov, fov_to, 1.0 - exp(-dt / fov_tau))
+
+	# rig tightens with speed; y damped slower so jumps don't pogo the frame
+	var pivot: Vector3 = bike.position + Vector3(0, 1.4, 0)
+	var desired := pivot - fwd * lerpf(CAM_DIST_REST, CAM_DIST_FAST, fast) \
+		+ Vector3(0, lerpf(CAM_RISE_REST, CAM_RISE_FAST, fast), 0)
+	var kxz := 1.0 - exp(-5.0 * dt)
+	_cam_pos.x = lerpf(_cam_pos.x, desired.x, kxz)
+	_cam_pos.z = lerpf(_cam_pos.z, desired.z, kxz)
+	_cam_pos.y = lerpf(_cam_pos.y, desired.y, 1.0 - exp(-2.5 * dt))
+	_cam_pos.y = maxf(_cam_pos.y, ground_height(_cam_pos)["h"] + 0.8)
+
+	# terrain punctuation: blur pulse on both air transitions, shake on touchdown
+	if bike.airborne != _was_airborne:
+		if speed > BLUR_SPEED_MIN:
+			_blur_t = BLUR_PULSE
+		if not bike.airborne:
+			_shake = maxf(_shake, clampf(absf(_prev_vy) / 8.0, 0.0, 1.0) * SHAKE_LAND_MAX)
+		_was_airborne = bike.airborne
+	_prev_vy = bike.vy
+	if bike.skid:
+		_shake = maxf(_shake, SHAKE_SKID)
+	_shake = maxf(_shake - dt * SHAKE_LAND_MAX / SHAKE_DECAY, 0.0)
+	_shake_phase += dt
+	cam.position = _cam_pos + (right * sin(_shake_phase * 47.0)
+		+ Vector3.UP * sin(_shake_phase * 31.0 + 1.7)) * _shake
+
+	# look down the road and into the turn, damped so it never snaps
+	var lead := fwd * lerpf(CAM_LEAD_REST, CAM_LEAD_FAST, fast) \
+		+ right * clampf(_yaw_rate * CAM_LEAD_TURN, -3.0, 3.0)
+	_cam_lead = _cam_lead.lerp(lead, 1.0 - exp(-6.0 * dt))
+	cam.look_at(pivot + _cam_lead)
+
+	var vig := smoothstep(6.0, CAM_SPEED_REF, speed) * 0.5
+	vignette_rect.visible = vig > 0.003
+	if vignette_rect.visible:
+		vignette_mat.set_shader_parameter("strength", vig)
+
+	_blur_t = maxf(_blur_t - dt, 0.0)
+	blur_rect.visible = _blur_t > 0.0  # hidden = no screen copy
+	if blur_rect.visible:
+		var b := _blur_t / BLUR_PULSE
+		blur_mat.set_shader_parameter("amount", b * b)
+
+	streaks.emitting = speed > STREAK_SPEED_MIN
+	if streaks.emitting:
+		streaks.amount_ratio = clampf((speed - STREAK_SPEED_MIN) / 5.0, 0.15, 1.0)
+
+
+## Full-rect shader pass on its own CanvasLayer. Negative order keeps it under the HUD.
+func _fx_layer(order: int, code: String) -> ColorRect:
+	var layer := CanvasLayer.new()
+	layer.layer = order
+	add_child(layer)
+	var sh := Shader.new()
+	sh.code = code
+	var sm := ShaderMaterial.new()
+	sm.shader = sh
+	var r := ColorRect.new()
+	r.set_anchors_preset(Control.PRESET_FULL_RECT)
+	r.material = sm
+	r.visible = false
+	layer.add_child(r)
+	return r
+
+
+## Thin quads streaming past the lens edges, parented to the camera.
+func _build_streaks() -> void:
+	var pm := ParticleProcessMaterial.new()
+	pm.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_RING
+	pm.emission_ring_axis = Vector3(0, 0, 1)
+	pm.emission_ring_height = 1.0
+	pm.emission_ring_radius = 5.0
+	pm.emission_ring_inner_radius = 2.6   # hollow centre: streaks only near the FOV edge
+	pm.direction = Vector3(0, 0, 1)
+	pm.spread = 6.0
+	pm.initial_velocity_min = 26.0
+	pm.initial_velocity_max = 40.0
+	pm.gravity = Vector3.ZERO
+	pm.scale_min = 0.6
+	pm.scale_max = 1.4
+
+	var qm := QuadMesh.new()
+	qm.size = Vector2(0.03, 1.1)
+	var mat := StandardMaterial3D.new()
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.albedo_color = Color(1, 1, 1, 0.22)
+	qm.material = mat
+
+	streaks = GPUParticles3D.new()
+	streaks.process_material = pm
+	streaks.draw_pass_1 = qm
+	streaks.amount = STREAK_MAX
+	streaks.lifetime = 0.55
+	streaks.local_coords = true
+	streaks.transform_align = GPUParticles3D.TRANSFORM_ALIGN_Z_BILLBOARD_Y_TO_VELOCITY
+	streaks.draw_order = GPUParticles3D.DRAW_ORDER_VIEW_DEPTH
+	streaks.visibility_aabb = AABB(Vector3(-7, -7, -2), Vector3(14, 14, 28))
+	streaks.position = Vector3(0, 0, -13.0)  # spawn ring ahead, flows back past the lens
+	streaks.emitting = false
+	cam.add_child(streaks)
 
 
 func _build_cars(obstacles: Array[AABB]) -> void:

@@ -44,7 +44,19 @@ const MU := 1.1                   # tire grip
 const BRAKE_KINETIC := 0.7        # grip a locked wheel keeps once it stops rolling
 const SLIDE_RISE := 0.25          # s a locked rear takes to work up to a full slide
 const SLIDE_FALL := 0.35          # s the tires take to hook back up
-const SLIDE_GRIP := 0.55          # lateral grip left at full slide
+const SLIDE_GRIP := 0.68          # lateral grip left at full slide — a sliding rear still
+                                  # carries weight, and at 0.55 the lateral budget was so
+                                  # thin that counter-steering out of a slide could not be
+                                  # done: swinging the bars back crossed the same demand
+                                  # that caused the slide. Only bites while _slide > 0.
+const DRIFT_GAIN := 0.40          # share of the asked-for turn a broken-away rear adds back
+const DRIFT_LEAN := 0.35          # how much of the bank the loose rear amplifies too
+const DRIFT_RISE := 0.25          # s for the rear to step out to that angle
+const DRIFT_FALL := 0.15          # s to tuck back in once the tires hook up
+const DRIFT_CATCH := 2.2          # counter-steer unwinds the drift this many times faster
+const DRIFT_WAG_AMP := 0.16       # share of the drift the onset wiggle rides on top of
+const DRIFT_WAG_HZ := 4.5         # rad/s of that wiggle
+const DRIFT_WAG_FALL := 3.2       # per-second decay, so the wag is gone once the arc settles
 const GRIP_CRASH := 1.55          # multiple of grip that ends the slide in a crash
 const SCRUB_RATE := 3.0           # how fast speed bleeds once past grip
 const HANDLING := 1.0             # scales peak turn authority — upgrade hook
@@ -110,6 +122,8 @@ var stroke := 0.0                 # kick strength on the frame a pedal is stampe
 var state := RIDING
 var skid := false
 var _slide := 0.0                 # 0..1 how far a locked rear has broken away
+var _drift := 0.0                 # rad/s of extra yaw the stepped-out rear is adding
+var _slide_t := 0.0               # s since this slide started, for the onset wag
 var danger := 0.0                  # 0..1 crash-risk telegraph, max of near-threshold signals
 var foot_down := false             # a foot is planted (very low speed balance save)
 var message := ""
@@ -200,6 +214,8 @@ func reset_to(pos: Vector3) -> void:
 	_pitch = 0.0
 	_pitch_v = 0.0
 	_slide = 0.0
+	_drift = 0.0
+	_slide_t = 0.0
 	danger = 0.0
 	state = RIDING
 	_sus_f = SUS_TRAVEL_F * SUS_SAG
@@ -370,6 +386,7 @@ func _physics_process(dt: float) -> void:
 			_crash("WASHOUT — front tire let go")
 			return
 	_slide = move_toward(_slide, 1.0 if skid else 0.0, dt / (SLIDE_RISE if skid else SLIDE_FALL))
+	_slide_t = _slide_t + dt if _slide > 0.0 else 0.0
 
 	# ---------- longitudinal ----------
 	var drag := 0.5 * RHO * CDA * speed * absf(speed) * (AIR_DRAG_MULT if airborne else 1.0)
@@ -424,14 +441,30 @@ func _physics_process(dt: float) -> void:
 	# banking carves the turn beyond what the bars allow, but the same lean buys
 	# less yaw the faster you go — speed costs handling
 	var yaw_rate := yaw_steer + LEAN_CARVE * GRAV * tan(lean) / maxf(speed, 4.0)
-	var fishtail := randf_range(-1.0, 1.0) * agility * 0.25 if skid else 0.0  # visual yaw noise, not grip-checked
+
+	# A rear that has broken away does not invent a direction — it amplifies the turn
+	# already being asked for, so a straight-line lock stays straight and a lock mid-corner
+	# swings the tail wide. The rear steps out over DRIFT_RISE, tucks back in faster than
+	# that on its own, and faster again if the bars are turned against it. The onset wag is
+	# a decaying sine off the slide clock, not noise: same slide, same wag, every time.
+	var drift_want := _slide * DRIFT_GAIN \
+		* (yaw_steer + DRIFT_LEAN * GRAV * tan(lean) / maxf(speed, 4.0))
+	var tau := DRIFT_RISE
+	if steer * _drift < 0.0:
+		tau = DRIFT_RISE / DRIFT_CATCH
+	elif absf(drift_want) < absf(_drift):
+		tau = DRIFT_FALL
+	_drift = lerpf(_drift, drift_want, clampf(dt / tau, 0.0, 1.0))
+	var drift := _drift + sin(_slide_t * DRIFT_WAG_HZ) * exp(-_slide_t * DRIFT_WAG_FALL) \
+		* DRIFT_WAG_AMP * absf(drift_want)
 
 	var grip_frac := 0.0
 	if airborne:
 		yaw_rate *= AIR_AUTHORITY
+		drift *= AIR_AUTHORITY  # no tire, no tail-out — whatever is left just coasts
 	else:
 		# friction circle: cornering + braking share grip
-		var lat_a := yaw_rate * speed
+		var lat_a := (yaw_rate + drift) * speed
 		var grip := MU * GRAV * lerpf(1.0, SLIDE_GRIP, _slide)
 		var grip_cap := grip * GRIP_CRASH
 		var total_a := sqrt(lat_a * lat_a + accel * accel)
@@ -449,7 +482,7 @@ func _physics_process(dt: float) -> void:
 			return
 		elif total_a > grip:
 			speed *= 1.0 - clampf((total_a - grip) / grip, 0.0, GRIP_CRASH - 1.0) * SCRUB_RATE * dt
-	yaw -= (yaw_rate + fishtail) * dt
+	yaw -= (yaw_rate + drift) * dt
 
 	# ---------- move ----------
 	rotation.y = yaw

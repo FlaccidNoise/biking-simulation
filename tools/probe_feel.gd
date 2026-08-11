@@ -98,4 +98,22 @@ func _init() -> void:
 		if i % 24 == 0:
 			print(_row(i))
 	Input.action_release("pedal_right")
+
+	print("--- standstill 6 s, no input: track-stand dabs ---")
+	_bike.reset_to(Vector3.ZERO)
+	_bike.auto_pedal = false
+	var dabs := 0
+	var was_down := false
+	var peak_lean := 0.0
+	for i in 360:
+		_bike._physics_process(DT)
+		if _bike.foot_down and not was_down:
+			dabs += 1
+		was_down = _bike.foot_down
+		peak_lean = maxf(peak_lean, absf(_bike.lean))
+		if i % 30 == 0:
+			print("  f=%3d lean=%+6.3f lean_vel=%+6.3f foot=%d blend=%.2f v=%5.2f" % [
+				i, _bike.lean, _bike.lean_vel, int(_bike.foot_down),
+				maxf(_bike._foot_bl, _bike._foot_br), _bike.speed])
+	print("  dabs=%d  max|lean|=%.3f  state=%d" % [dabs, peak_lean, _bike.state])
 	quit()

@@ -65,6 +65,20 @@ const MAX_STEER_LOW := 0.55       # rad of lock available at walking pace
 const STEER_RISE := 0.22          # s from centre to full deflection
 const STEER_RETURN := 0.10        # s back to centre
 const LEAN_CARVE := 0.55          # share of the lean's turn the tires actually carve
+const STAND_SPEED := 1.2          # m/s under which the self-centring spring fades out —
+                                  # nothing holds a stopped bike upright but the rider
+const FOOT_SPEED := 1.5           # m/s under which a foot can still reach the road
+const FOOT_PEDAL_FREE := 0.35     # trigger level past which that foot is busy pedalling
+const FOOT_FREE_T := 0.50         # s clear of the pedals before a foot can reach the road
+const FOOT_LEAN_ON := 0.12        # rad of lean that sends a foot down
+const FOOT_LEAN_OFF := 0.06       # rad it has to come back inside before the foot lifts
+const FOOT_MIN_T := 0.30          # s a dab stays planted regardless — no flicker
+const FOOT_PUSH := 60.0           # how hard the planted leg shoves back toward upright
+const FOOT_DAMP := 10.0           # and how much of the roll rate it eats
+const FOOT_SCRUB := 0.30          # m/s a dab costs, once, on the frame the foot lands
+const FOOT_BLEND := 8.0           # per-second ease of the leg-out pose, both directions
+const FOOT_SWING := 0.50          # rad the planted leg swings away from the frame
+const FOOT_EXTEND := -0.10        # rad of hip pitch with the leg straightened down
 const WALL_BACKOFF := 0.8         # m shoved clear of a face too steep to ride
 const AIR_AUTHORITY := 0.3        # fraction of turn rate you keep off the ground
 const AIR_DRAG_MULT := 0.5        # tucked in the air
@@ -150,6 +164,11 @@ var _jump_buf := 0.0
 var _coyote := 0.0
 var _pitch := 0.0
 var _pitch_v := 0.0
+var _foot_idle := 0.0             # s since a trigger was last held down
+var _foot_t := 0.0                # s the current dab has been planted
+var _foot_side := 0.0             # -1 left, +1 right, 0 while both feet are up
+var _foot_bl := 0.0               # 0..1 leg-out blend, left and right, eased both ways
+var _foot_br := 0.0
 
 # suspension state: compression in metres, 0 = full droop. Nothing here feeds the
 # sim — it reads speed / accel / crouch / vy and moves the frame against the wheels.
@@ -217,6 +236,12 @@ func reset_to(pos: Vector3) -> void:
 	_drift = 0.0
 	_slide_t = 0.0
 	danger = 0.0
+	foot_down = false
+	_foot_idle = 0.0
+	_foot_t = 0.0
+	_foot_side = 0.0
+	_foot_bl = 0.0
+	_foot_br = 0.0
 	state = RIDING
 	_sus_f = SUS_TRAVEL_F * SUS_SAG
 	_sus_r = SUS_TRAVEL_R * SUS_SAG
@@ -415,7 +440,9 @@ func _physics_process(dt: float) -> void:
 	var yaw_steer := speed * tan(steer) / WHEELBASE
 	var lean_eq := atan(yaw_steer * speed / GRAV)
 
-	var spring := lerpf(5.0, 16.0, agility)   # self-stability grows with speed
+	# self-stability grows with speed, and below STAND_SPEED it goes away entirely:
+	# a bike rolling at walking pace still steers itself upright, a parked one does not
+	var spring := lerpf(5.0, 16.0, agility) * clampf(speed / STAND_SPEED, 0.0, 1.0)
 	var damp := lerpf(2.5, 7.0, agility)
 	var topple := 0.0 if airborne else (1.0 - agility) * 12.0 * (0.35 + 0.65 * clampf(speed / 1.5, 0.0, 1.0))  # softer at launch
 	_wobble_t += dt
@@ -424,12 +451,24 @@ func _physics_process(dt: float) -> void:
 	var balance := (1.0 - agility) * 12.0 * steer_cmd  # steer into the fall
 	var lean_acc := spring * (lean_eq - lean) - damp * lean_vel \
 		+ topple * sin(lean) + wobble + rock - balance
-	# feet-down save: below ~4 km/h a planted foot catches big leans
-	foot_down = false
-	var feet := 0.0 if airborne else 1.0 - clampf(speed / 1.2, 0.0, 1.0)
-	if feet > 0.0 and absf(lean) > 0.25:
+	# feet-down save: with the spring gone the bike genuinely topples, so the rider
+	# dabs a foot on the low side. It stays down for FOOT_MIN_T and until the lean is
+	# back inside FOOT_LEAN_OFF — a dab that flickers frame to frame is not a dab.
+	# A foot on a pedal cannot reach the road either, so launching out of a standstill
+	# commits you to steering out of the lean instead of dabbing your way up to speed.
+	_foot_idle = 0.0 if maxf(rt, lt) > FOOT_PEDAL_FREE else _foot_idle + dt
+	var can_foot := not airborne and speed < FOOT_SPEED and _foot_idle > FOOT_FREE_T
+	if foot_down:
+		_foot_t += dt
+		if not can_foot or (_foot_t >= FOOT_MIN_T and absf(lean) < FOOT_LEAN_OFF):
+			foot_down = false
+	elif can_foot and absf(lean) > FOOT_LEAN_ON:
 		foot_down = true
-		lean_acc += -(lean - 0.25 * signf(lean)) * 60.0 * feet - lean_vel * 10.0 * feet
+		_foot_t = 0.0
+		_foot_side = signf(lean)
+		speed = maxf(speed - FOOT_SCRUB, 0.0)  # a dab costs momentum
+	if foot_down:
+		lean_acc += -lean * FOOT_PUSH - lean_vel * FOOT_DAMP
 	lean_vel += lean_acc * dt
 	lean += lean_vel * dt
 
@@ -609,6 +648,7 @@ func _crash(kind: String) -> void:
 	state = CRASHED
 	_crash_timer = CRASH_TIME
 	skid = false
+	foot_down = false
 	_flash(kind)
 	crashed.emit(kind)
 
@@ -817,5 +857,11 @@ func _update_visuals(dt: float) -> void:
 	_wheel_f.rotation.x = _wheel_angle
 	_wheel_r.rotation.x = _wheel_angle
 	_crank_p.rotation.x = -crank_phase
-	leg_r.rotation.x = -0.55 - sin(crank_phase) * 0.4
-	leg_l.rotation.x = -0.55 - sin(crank_phase + PI) * 0.4
+	# the planted side leaves the cranks and reaches for the road; the other leg keeps
+	# pedalling. Both blends ease, so nothing about the dab lands in a single frame.
+	_foot_br = move_toward(_foot_br, 1.0 if foot_down and _foot_side > 0.0 else 0.0, FOOT_BLEND * dt)
+	_foot_bl = move_toward(_foot_bl, 1.0 if foot_down and _foot_side < 0.0 else 0.0, FOOT_BLEND * dt)
+	leg_r.rotation.x = lerpf(-0.55 - sin(crank_phase) * 0.4, FOOT_EXTEND, _foot_br)
+	leg_l.rotation.x = lerpf(-0.55 - sin(crank_phase + PI) * 0.4, FOOT_EXTEND, _foot_bl)
+	leg_r.rotation.z = FOOT_SWING * _foot_br
+	leg_l.rotation.z = -FOOT_SWING * _foot_bl

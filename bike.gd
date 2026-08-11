@@ -13,13 +13,28 @@ const COM_HEIGHT := 1.05
 const CG_FRONT_DIST := 0.58       # horizontal dist, front contact patch -> under-CoM
 const GEAR_RATIO := 4.0
 const CRANK_INERTIA := 0.35
-const MAX_CRANK_TORQUE := 24.0    # drive scale per foot at mid-stroke, full legs
+const MAX_CRANK_TORQUE := 22.0    # drive scale per foot at mid-stroke, full legs. The
+                                  # per-stroke kicks below carry the launch the held
+                                  # trigger used to, so this pays out less than it did
 const MAX_CADENCE := 12.6         # rad/s the legs can push (~120 rpm)
 const CADENCE_FADE := 3.0         # torque holds up through mid cadence, folds near the top
 const PEDAL_FLOOR := 0.24         # credit for a slightly early or late pull
 const MASH_FLOOR := 0.05          # what's left of that floor with both triggers buried
 const UPSTROKE_FIGHT := 0.70      # how hard a leg on the up-stroke pushes back
-const AUTO_PEDAL_SHAPE := 0.44    # steady stroke the accessibility toggle pays out
+const AUTO_PEDAL_SHAPE := 0.48    # steady stroke the accessibility toggle pays out — held
+                                  # against MAX_CRANK_TORQUE so auto-pedal keeps its numbers
+const STROKE_EDGE := 0.35         # trigger value a fresh press crosses to land a stroke
+const STROKE_SNAP := 0.70         # rise across the history window that reads as a full stab
+const STROKE_SOFT := 0.40         # share of the kick the laziest squeeze keeps
+const STROKE_KICK := 1.50         # m/s a sharp, well-timed stamp adds from a standstill
+const STROKE_IDEAL := 0.80        # crank angle past top dead centre a stroke wants to land on
+const STROKE_ARC := 1.20          # rad either side of that still paying in full
+const STROKE_TAPER := 1.20        # rad of fade past the arc, down to STROKE_LATE
+const STROKE_LATE := 0.30         # share of the kick a badly mistimed stroke keeps
+const STROKE_FADE_FULL := 3.0     # m/s below which a stroke pays out in full
+const STROKE_FADE_END := 6.5      # m/s past which strokes add nothing — the top end is the drivetrain's
+const STROKE_ROCK := 0.30         # lean kick a full-strength stroke throws in
+const STROKE_PULSE_FALL := 9.0    # per-second decay of the `stroke` pulse
 const CDA := 0.40
 const RHO := 1.225
 const CRR := 0.006
@@ -66,6 +81,7 @@ var auto_pedal := false           # accessibility: hold a trigger, skip the timi
 var crank_phase := 0.0            # 0 = right pedal at top
 var crank_speed := 0.0
 var cadence := 0.0                # smoothed, for HUD
+var stroke := 0.0                 # kick strength on the frame a pedal is stamped, decays fast
 var state := RIDING
 var skid := false
 var danger := 0.0                  # 0..1 crash-risk telegraph, max of near-threshold signals
@@ -81,6 +97,9 @@ var crouch := 0.0                 # 0..1 preload compression, for visuals
 
 var _prev_rt := 0.0
 var _prev_lt := 0.0
+var _rt_hist := PackedFloat32Array([0.0, 0.0, 0.0])  # 3 frames of trigger, read for press speed
+var _lt_hist := PackedFloat32Array([0.0, 0.0, 0.0])
+var _hist_i := 0
 var _prev_auto := false
 var _crash_timer := 0.0
 var _wobble_t := 0.0
@@ -128,6 +147,7 @@ func reset_to(pos: Vector3) -> void:
 	steer_cmd = 0.0
 	crank_speed = 0.0
 	cadence = 0.0
+	stroke = 0.0
 	vy = 0.0
 	airborne = false
 	crouch = 0.0
@@ -222,10 +242,35 @@ func _physics_process(dt: float) -> void:
 		torque_r = rt * _pedal_shape(sin(crank_phase), fl) * MAX_CRANK_TORQUE * leg_factor
 		torque_l = lt * _pedal_shape(sin(crank_phase + PI), fl) * MAX_CRANK_TORQUE * leg_factor
 	var crank_torque := maxf(torque_r + torque_l, 0.0)
-	if (rt > 0.7 and _prev_rt <= 0.7 and torque_r > 5.0) \
-			or (lt > 0.7 and _prev_lt <= 0.7 and torque_l > 5.0):
-		crank_torque += 60.0 * leg_factor  # launch kick on a fresh hard pull
-		lean_vel += (1.0 if torque_r > torque_l else -1.0) * 0.2 * leg_factor  # sprint rock
+
+	# A fresh press is a discrete stamp on the pedal, worth a speed kick on top of
+	# the torque the held trigger pays out. Stab it and the kick is full; squeeze it
+	# and most of the kick is gone. Mistime it and the crank is not there to take it.
+	# Holding a trigger down gives one stroke and nothing after, so speed above
+	# STROKE_FADE_END is the drivetrain's alone and the sprint numbers stand.
+	stroke = move_toward(stroke, 0.0, STROKE_PULSE_FALL * dt)
+	var kick := 0.0
+	var kick_side := 0.0
+	if not auto_pedal and not airborne:
+		# a stamp needs somewhere to go: buried triggers mean both feet are already
+		# loading the cranks, the same jam the drivetrain pays out at MASH_FLOOR for
+		var pay := clampf((STROKE_FADE_END - speed) / (STROKE_FADE_END - STROKE_FADE_FULL), 0.0, 1.0) \
+			* (1.0 - minf(rt, lt))
+		# both feet at once is still one stamp, so the kicks compete rather than stack
+		if rt >= STROKE_EDGE and _prev_rt < STROKE_EDGE:
+			kick = STROKE_KICK * _stroke_sharp(_rt_hist, rt) * _stroke_ready(crank_phase) * pay
+			kick_side = kick
+		if lt >= STROKE_EDGE and _prev_lt < STROKE_EDGE:
+			var kl := STROKE_KICK * _stroke_sharp(_lt_hist, lt) * _stroke_ready(crank_phase + PI) * pay
+			if kl > kick:
+				kick = kl
+				kick_side = -kl
+		if kick > 0.0:
+			stroke = maxf(stroke, kick)
+			lean_vel += kick_side / STROKE_KICK * STROKE_ROCK  # the bike rocks under the stamp
+	_rt_hist[_hist_i] = rt
+	_lt_hist[_hist_i] = lt
+	_hist_i = (_hist_i + 1) % _rt_hist.size()
 	_prev_rt = rt
 	_prev_lt = lt
 	var drive_force := 0.0
@@ -273,7 +318,7 @@ func _physics_process(dt: float) -> void:
 	var accel := (drive_force - drag - roll) / MASS - brake_decel
 	if not airborne:
 		accel -= GRAV * grade / sqrt(1.0 + grade * grade)  # climbs bleed speed, descents pay it back
-	speed = maxf(speed + accel * dt, 0.0)
+	speed = maxf(speed + accel * dt, 0.0) + kick
 
 	# ---------- steering / lean ----------
 	# Slew the raw input first. A keyboard tap is a step function, and a step
@@ -400,6 +445,22 @@ func _physics_process(dt: float) -> void:
 ## leg is shoving the crank backwards and the stroke goes negative.
 func _pedal_shape(s: float, fl: float) -> float:
 	return maxf(s, fl + minf(s, 0.0) * UPSTROKE_FIGHT)
+
+
+## How hard the rider stabbed a trigger, from its rise across the history window.
+## A keyboard key steps 0 -> 1 in one frame; an analog squeeze crawls up over many.
+func _stroke_sharp(hist: PackedFloat32Array, now: float) -> float:
+	var lo := now
+	for v in hist:
+		lo = minf(lo, v)
+	return lerpf(STROKE_SOFT, 1.0, clampf((now - lo) / STROKE_SNAP, 0.0, 1.0))
+
+
+## Kick credit for stamping on a pedal sitting at crank angle `a`: full through the
+## power stroke and the moment before it, down to STROKE_LATE round the back.
+func _stroke_ready(a: float) -> float:
+	var off := absf(wrapf(a - STROKE_IDEAL, -PI, PI))
+	return lerpf(STROKE_LATE, 1.0, clampf((STROKE_ARC + STROKE_TAPER - off) / STROKE_TAPER, 0.0, 1.0))
 
 
 ## Resolve a landing: crash if out of shape, else redirect velocity along the slope.

@@ -120,6 +120,26 @@ const SUS_RIDER_ZETA := 1.0       # and they do not bounce back — arms and kne
 const PITCH_OMEGA := 10.0         # rad/s of the visual pitch spring
 const PITCH_ZETA := 0.90          # touchdown re-orientation settles instead of snapping
 
+# --- rider secondary motion (visual only: reads sim state, never writes it) ---
+# The rider is not bolted to the frame. He hangs off the bars with 90 kg of his own
+# inertia, so every accel the frame takes, he takes a beat later and a beat further.
+const RIDER_HIP := Vector3(0.0, 1.00, 0.72)   # saddle, in chassis space: he turns about this
+const ARM_SHOULDER := Vector3(0.14, 1.40, 0.36)  # right side; the left mirrors in x
+const ARM_HAND := Vector3(0.22, 1.00, 0.14)      # grip — stays on the bars, on the frame
+const RIDER_HZ := 2.5             # limbs: slower than the springs, quicker than the crouch
+const RIDER_ZETA := 0.90          # one soft overshoot and he is still again
+const RIDER_PITCH_A := 0.045      # rad of hip fold per m/s^2 — brakes fold him over the bars
+const RIDER_PITCH_MAX := 0.30     # rad the accel term may ask for either way
+const RIDER_LAND_FOLD := 2.00     # rad/s of forward fold per m/s of impact speed
+const RIDER_LAND_MAX := 14.0      # rad/s cap: a big drop folds him, it does not somersault him
+const RIDER_STROKE_KICK := 0.04   # rad of pitch-back a full stroke stamps into the shoulders
+const RIDER_ROLL_LEAN := 0.18     # share of the bank he takes back out — the head seeks vertical
+const RIDER_ROLL_FLICK := 0.016   # rad of counter-dip per rad/s the bars are moving. The bars
+                                  # return 2.2x faster than they turn, so this is a target the
+                                  # spring chases, not an impulse — a flick that lands in one
+                                  # frame on the way back would throw him off the bike
+const RIDER_ROLL_DIP := 0.075     # rad that dip may reach, either way
+
 enum { RIDING, CRASHED }
 
 var speed := 0.0
@@ -181,10 +201,21 @@ var _rider_v := 0.0
 var _long_a := 0.0                # last frame's longitudinal accel, for weight transfer
 var _land_vy := 0.0               # impact speed parked for the stroke to pick up
 
+# rider state: radians off the frame at the hip. Same deal — reads the sim, writes nothing.
+var _rp := 0.0                    # pitch, + = shoulders back
+var _rp_v := 0.0
+var _rr := 0.0                    # roll, + = head held out of the turn, toward vertical
+var _rr_v := 0.0
+var _steer_prev := 0.0            # last frame's bars, for the counter-steer dip
+
 # attachment nodes (visuals hang off these)
 var chassis: Node3D
 var leg_l: Node3D
 var leg_r: Node3D
+var _rider_p: Node3D              # torso + head + arms, pivoting at the saddle
+var _arm_r: MeshInstance3D
+var _arm_l: MeshInstance3D
+var _arm_len := 0.0               # shoulder-to-grip at rest, so the strut can be re-scaled
 
 # bike model pivots (aeron-old-bike, CC-BY 3.0): plain nodes we rotate
 var _steer_pivot: Node3D
@@ -251,10 +282,18 @@ func reset_to(pos: Vector3) -> void:
 	_rider_v = 0.0
 	_long_a = 0.0
 	_land_vy = 0.0
+	_rp = 0.0
+	_rp_v = 0.0
+	_rr = 0.0
+	_rr_v = 0.0
+	_steer_prev = 0.0
 	rotation.y = yaw
 	chassis.rotation.z = 0.0
 	chassis.rotation.x = 0.0
 	chassis.position.y = 0.0
+	_rider_p.rotation = Vector3.ZERO
+	_aim_arm(_arm_r, 1.0)
+	_aim_arm(_arm_l, -1.0)
 	_wheel_f.position.y = _wf_rest_y
 	_wheel_r.position.y = _wr_rest_y
 	_flash("Back on the bike")
@@ -696,6 +735,10 @@ func _strut(parent: Node3D, from: Vector3, to: Vector3, thick: float, color: Col
 	return mi
 
 
+func _mirror(v: Vector3) -> Vector3:
+	return Vector3(-v.x, v.y, v.z)
+
+
 # --- bike model assembly (aeron-old-bike, CC-BY 3.0, separate mesh nodes) ---
 # model: front = -Z, wheel r=0.347, wheelbase 1.10 — matches physics as-is
 
@@ -743,20 +786,30 @@ func _build_visuals() -> void:
 	# model front is +Z; physics forward is -Z — flip last so pivots come along
 	inst.rotation.y = PI
 
-	# rider (primitives, tuned by eye for this frame; front = -Z)
+	# rider (primitives, tuned by eye for this frame; front = -Z). Torso, head and arms
+	# hang off a pivot at the saddle so the whole upper body can pitch and roll against
+	# the frame; the legs stay on the chassis, since they are tied to the cranks.
+	# Everything below is written in chassis space and offset onto the pivot, so the
+	# rest pose is the pose it always was.
 	var hoodie := Color(0.2, 0.35, 0.7)
 	var pants := Color(0.16, 0.16, 0.2)
-	_strut(chassis, Vector3(0, 1.02, 0.78), Vector3(0, 1.42, 0.35), 0.16, hoodie)  # torso
+	_rider_p = Node3D.new()
+	_rider_p.position = RIDER_HIP
+	chassis.add_child(_rider_p)
+	_strut(_rider_p, Vector3(0, 1.02, 0.78) - RIDER_HIP, Vector3(0, 1.42, 0.35) - RIDER_HIP,
+		0.16, hoodie)  # torso
 	var head := MeshInstance3D.new()
 	var sm := SphereMesh.new()
 	sm.radius = 0.11
 	sm.height = 0.22
 	head.mesh = sm
-	head.position = Vector3(0, 1.53, 0.28)
+	head.position = Vector3(0, 1.53, 0.28) - RIDER_HIP
 	head.material_override = _mat(Color(0.85, 0.68, 0.58))
-	chassis.add_child(head)
-	_strut(chassis, Vector3(0.14, 1.40, 0.36), Vector3(0.22, 1.00, 0.14), 0.045, hoodie)   # arm R
-	_strut(chassis, Vector3(-0.14, 1.40, 0.36), Vector3(-0.22, 1.00, 0.14), 0.045, hoodie) # arm L
+	_rider_p.add_child(head)
+	_arm_len = ARM_SHOULDER.distance_to(ARM_HAND)
+	_arm_r = _strut(_rider_p, ARM_SHOULDER - RIDER_HIP, ARM_HAND - RIDER_HIP, 0.045, hoodie)
+	_arm_l = _strut(_rider_p, _mirror(ARM_SHOULDER) - RIDER_HIP, _mirror(ARM_HAND) - RIDER_HIP,
+		0.045, hoodie)
 	leg_r = Node3D.new()
 	leg_r.position = Vector3(0.10, 1.00, 0.76)
 	chassis.add_child(leg_r)
@@ -837,8 +890,60 @@ func _update_suspension(dt: float) -> void:
 		_land_vy = 0.0
 
 
+## One spring-damper step on a rider joint, in radians. Same shape as the wheels',
+## without the stops: limbs run out of authority, not out of travel.
+func _rider_step(x: float, v: float, target: float, dt: float) -> Vector2:
+	var w := TAU * RIDER_HZ
+	v += (-w * w * (x - target) - 2.0 * RIDER_ZETA * w * v) * dt
+	return Vector2(x + v * dt, v)
+
+
+## Re-hang one arm between its shoulder, which rides on the rider, and its grip on the
+## bars, which does not move. `mirror` is +1 for the right arm, -1 for the left. A rigid
+## strut would let go of the bars the moment he folds, so the arm swings and stretches.
+func _aim_arm(arm: MeshInstance3D, mirror: float) -> void:
+	var shoulder := Vector3(ARM_SHOULDER.x * mirror, ARM_SHOULDER.y, ARM_SHOULDER.z) - RIDER_HIP
+	var hand: Vector3 = _rider_p.transform.affine_inverse() \
+		* Vector3(ARM_HAND.x * mirror, ARM_HAND.y, ARM_HAND.z)
+	var d := hand - shoulder
+	arm.position = (shoulder + hand) * 0.5
+	arm.basis = Basis(Quaternion(Vector3.UP, d.normalized())) \
+		* Basis.from_scale(Vector3(1.0, d.length() / _arm_len, 1.0))
+
+
+## Move the rider one frame. Reads the sim, writes nothing back to it. `land_vy` is the
+## touchdown speed read before the suspension eats it, so both get the same frame.
+func _update_rider(dt: float, land_vy: float) -> void:
+	if dt <= 0.0:
+		return
+	# the accel the frame takes, he takes at the hip: brakes fold him over the bars,
+	# drive rocks him back off them, and each pedal stamp stands him up a little further
+	var pitch_to := clampf(_long_a * RIDER_PITCH_A, -RIDER_PITCH_MAX, RIDER_PITCH_MAX) \
+		+ stroke * RIDER_STROKE_KICK
+	if land_vy < 0.0:
+		_rp_v -= minf(-land_vy * RIDER_LAND_FOLD, RIDER_LAND_MAX)
+	var s := _rider_step(_rp, _rp_v, pitch_to, dt)
+	_rp = s.x
+	_rp_v = s.y
+	# the bike banks under him and he pays part of it back, so the head stays nearer
+	# vertical than the frame does. Flicking the bars throws him the other way first —
+	# the frame rolls the moment the bars move, 40 kg of torso does not.
+	var flick := clampf((steer_cmd - _steer_prev) / dt * RIDER_ROLL_FLICK,
+		-RIDER_ROLL_DIP, RIDER_ROLL_DIP)
+	_steer_prev = steer_cmd
+	s = _rider_step(_rr, _rr_v, lean * RIDER_ROLL_LEAN + flick, dt)
+	_rr = s.x
+	_rr_v = s.y
+	_rider_p.rotation.x = _rp
+	_rider_p.rotation.z = _rr
+	_aim_arm(_arm_r, 1.0)
+	_aim_arm(_arm_l, -1.0)
+
+
 func _update_visuals(dt: float) -> void:
+	var land_vy := _land_vy   # the suspension clears this below; the rider is owed it too
 	_update_suspension(dt)
+	_update_rider(dt, land_vy)
 	# front compressed more than rear = nose down, and nose down is negative here:
 	# airborne _pitch is atan2(vy, speed), so climbing reads positive
 	var sus_pitch := -atan((_sus_f - _sus_r) / WHEELBASE)

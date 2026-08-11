@@ -9,10 +9,11 @@ var _bike: Node3D
 
 func _row(i: int) -> String:
 	return ("  f=%3d air=%d y=%6.3f vy=%6.2f v=%5.2f pitch=%6.2f chY=%6.3f crouch=%.2f"
-		+ " sf=%5.3f sr=%5.3f wfHold=%+.3f wfRaw=%+.3f") % [
+		+ " sf=%5.3f sr=%5.3f wfHold=%+.3f wfRaw=%+.3f rPit=%+6.2f rRol=%+6.2f") % [
 		i, int(_bike.airborne), _bike.position.y, _bike.vy, _bike.speed,
 		rad_to_deg(_bike.chassis.rotation.x), _bike.chassis.position.y, _bike.crouch,
-		_bike._sus_f, _bike._sus_r, _hold(), _raw()]
+		_bike._sus_f, _bike._sus_r, _hold(), _raw(),
+		rad_to_deg(_bike._rp), rad_to_deg(_bike._rr)]
 
 
 ## Front axle height change vs rest, small-angle. Only the suspension part of the
@@ -49,10 +50,16 @@ func _init() -> void:
 	var max_dy := 0.0
 	var prev_pitch: float = _bike.chassis.rotation.x
 	var prev_y: float = _bike.position.y + _bike.chassis.position.y
+	var fold := 0.0
+	var recover := -1
 	for i in 180:
 		var was_air: bool = _bike.airborne
 		_bike._physics_process(DT)
 		logs.append(_row(i))
+		if td >= 0:
+			fold = minf(fold, _bike._rp)
+			if recover < 0 and fold < -0.02 and absf(_bike._rp) < 0.02:
+				recover = i
 		var vis_y: float = _bike.position.y + _bike.chassis.position.y
 		var pitch: float = _bike.chassis.rotation.x
 		if td < 0 and was_air and not _bike.airborne:
@@ -66,6 +73,8 @@ func _init() -> void:
 		print(logs[i])
 	print("  touchdown f=%d  next 40 f: max 1-frame |dpitch|=%.2f deg  |d visY|=%.3f m"
 		% [td, rad_to_deg(max_dpitch), max_dy])
+	print("  rider fold peak=%.1f deg  back inside 1 deg after %.2f s"
+		% [rad_to_deg(fold), (recover - td) * DT])
 
 	print("--- preload 0.5 s at 8 m/s, then release ---")
 	_bike.reset_to(Vector3.ZERO)
@@ -112,8 +121,26 @@ func _init() -> void:
 		was_down = _bike.foot_down
 		peak_lean = maxf(peak_lean, absf(_bike.lean))
 		if i % 30 == 0:
-			print("  f=%3d lean=%+6.3f lean_vel=%+6.3f foot=%d blend=%.2f v=%5.2f" % [
+			print("  f=%3d lean=%+6.3f lean_vel=%+6.3f foot=%d blend=%.2f v=%5.2f rRol=%+6.2f" % [
 				i, _bike.lean, _bike.lean_vel, int(_bike.foot_down),
-				maxf(_bike._foot_bl, _bike._foot_br), _bike.speed])
+				maxf(_bike._foot_bl, _bike._foot_br), _bike.speed, rad_to_deg(_bike._rr)])
 	print("  dabs=%d  max|lean|=%.3f  state=%d" % [dabs, peak_lean, _bike.state])
+
+	print("--- bar flick right at 10 m/s, 0.2 s, then centre: counter-steer dip ---")
+	_bike.reset_to(Vector3.ZERO)
+	_bike.speed = 10.0
+	Input.action_press("steer_right", 1.0)
+	var dip := 0.0
+	var dip_f := 0
+	for i in 60:
+		if i == 12:
+			Input.action_release("steer_right")
+		_bike._physics_process(DT)
+		if _bike._rr > dip:
+			dip = _bike._rr
+			dip_f = i
+		if i % 6 == 0:
+			print("  f=%3d steer_cmd=%+5.2f lean=%+6.3f rRol=%+6.2f rPit=%+6.2f" % [
+				i, _bike.steer_cmd, _bike.lean, rad_to_deg(_bike._rr), rad_to_deg(_bike._rp)])
+	print("  dip peak=%.2f deg at f=%d (%.2f s)" % [rad_to_deg(dip), dip_f, dip_f * DT])
 	quit()

@@ -73,6 +73,27 @@ const LAND_VN_MAX := 8.0          # m/s into the surface before it's a case
 const LAND_KEEP_MIN := 0.75       # speed kept on the sloppiest legal landing
 const MAX_GRADE := 1.5            # steeper than this in one step is a wall, not a slope
 
+# --- suspension (visual only: reads sim state, never writes it) ---
+const SUS_TRAVEL_F := 0.085       # m of fork stroke, full droop to bottom-out
+const SUS_TRAVEL_R := 0.070       # the rear triangle gives less than the fork does
+const SUS_SAG := 0.28             # share of travel the bike sits on doing nothing
+const SUS_HZ_F := 3.4             # spring rate, written as the frequency you see
+const SUS_HZ_R := 3.8
+const SUS_ZETA_C := 0.35          # compression damping — soft, so the stroke shows
+const SUS_ZETA_R := 0.55          # rebound damping — one overshoot, then it settles
+const SUS_XFER := 0.71            # share of travel spent per g of weight transfer
+const SUS_SQUAT := 2.5            # chain pull squats the rear past the transfer alone
+const SUS_LAND_SHARE := 0.55      # share of impact vy that becomes stroke velocity
+const SUS_LAND_MAX := 2.6         # m/s of stroke — a 1.2 m drop already bottoms it out
+const SUS_PRELOAD := 0.80         # share of travel a full crouch squats onto
+const SUS_PRELOAD_BF := 0.20      # extra front squat when the front brake is in the preload
+const SUS_RIDER_DROP := 0.120     # m the rider folds down on top of the fork's stroke —
+                                  # 85 mm of fork can't account for the preload dip alone
+const SUS_RIDER_HZ := 1.6         # limbs are slower and softer than the springs
+const SUS_RIDER_ZETA := 1.0       # and they do not bounce back — arms and knees just extend
+const PITCH_OMEGA := 10.0         # rad/s of the visual pitch spring
+const PITCH_ZETA := 0.90          # touchdown re-orientation settles instead of snapping
+
 enum { RIDING, CRASHED }
 
 var speed := 0.0
@@ -114,6 +135,18 @@ var _pop := 0.0                   # buffered impulse waiting for touchdown
 var _jump_buf := 0.0
 var _coyote := 0.0
 var _pitch := 0.0
+var _pitch_v := 0.0
+
+# suspension state: compression in metres, 0 = full droop. Nothing here feeds the
+# sim — it reads speed / accel / crouch / vy and moves the frame against the wheels.
+var _sus_f := SUS_TRAVEL_F * SUS_SAG
+var _sus_r := SUS_TRAVEL_R * SUS_SAG
+var _sus_fv := 0.0
+var _sus_rv := 0.0
+var _rider := 0.0                 # extra drop the rider's knees and elbows take
+var _rider_v := 0.0
+var _long_a := 0.0                # last frame's longitudinal accel, for weight transfer
+var _land_vy := 0.0               # impact speed parked for the stroke to pick up
 
 # attachment nodes (visuals hang off these)
 var chassis: Node3D
@@ -126,6 +159,10 @@ var _wheel_f: Node3D
 var _wheel_r: Node3D
 var _crank_p: Node3D
 var _wheel_angle := 0.0
+var _wf_rest_y := 0.0             # wheel pivot heights at rest, and how far fore/aft of
+var _wr_rest_y := 0.0             # the chassis origin the axles sit, so the suspension
+var _wf_z := 0.0                  # can be undone at each axle and the tires stay planted
+var _wr_z := 0.0
 
 
 func _ready() -> void:
@@ -161,13 +198,24 @@ func reset_to(pos: Vector3) -> void:
 	_jump_buf = 0.0
 	_coyote = 0.0
 	_pitch = 0.0
+	_pitch_v = 0.0
 	_slide = 0.0
 	danger = 0.0
 	state = RIDING
+	_sus_f = SUS_TRAVEL_F * SUS_SAG
+	_sus_r = SUS_TRAVEL_R * SUS_SAG
+	_sus_fv = 0.0
+	_sus_rv = 0.0
+	_rider = 0.0
+	_rider_v = 0.0
+	_long_a = 0.0
+	_land_vy = 0.0
 	rotation.y = yaw
 	chassis.rotation.z = 0.0
 	chassis.rotation.x = 0.0
 	chassis.position.y = 0.0
+	_wheel_f.position.y = _wf_rest_y
+	_wheel_r.position.y = _wr_rest_y
 	_flash("Back on the bike")
 
 
@@ -327,6 +375,8 @@ func _physics_process(dt: float) -> void:
 	var drag := 0.5 * RHO * CDA * speed * absf(speed) * (AIR_DRAG_MULT if airborne else 1.0)
 	var roll := 0.0 if airborne else CRR * MASS * GRAV * signf(speed)
 	var accel := (drive_force - drag - roll) / MASS - brake_decel
+	_long_a = accel  # read by the suspension for weight transfer, before the grade term:
+	                 # a slope tips the whole bike, it does not load one end
 	if not airborne:
 		accel -= GRAV * grade / sqrt(1.0 + grade * grade)  # climbs bleed speed, descents pay it back
 	speed = maxf(speed + accel * dt, 0.0) + kick
@@ -454,7 +504,11 @@ func _physics_process(dt: float) -> void:
 		position.y = lh
 
 	var pitch_to := atan2(vy, maxf(speed, 2.0)) if airborne else atan(grade) - 0.14 * crouch * _preload_bf
-	_pitch = lerpf(_pitch, pitch_to, 1.0 - exp(-12.0 * dt))
+	# a spring, not a lerp: touchdown swings the target 25 deg in one frame and the
+	# lerp handed the whole first slice of that straight to the screen
+	_pitch_v += (-PITCH_OMEGA * PITCH_OMEGA * (_pitch - pitch_to)
+		- 2.0 * PITCH_ZETA * PITCH_OMEGA * _pitch_v) * dt
+	_pitch += _pitch_v * dt
 	danger = maxf(maxf(grip_frac, endo_frac), maxf(lean_frac, land_frac))
 	_update_visuals(dt)
 
@@ -511,6 +565,7 @@ func _touchdown(land: Dictionary) -> bool:
 	var align := clampf(1.0 - (mismatch - LAND_FREE) / (LAND_CONE - LAND_FREE), 0.0, 1.0)
 	speed = maxf(v.dot(down_slope) * lerpf(LAND_KEEP_MIN, 1.0, align), 0.0)
 	position.y = land["h"]
+	_land_vy = vy  # the sim deletes the drop here; the suspension still owes it a stroke
 	vy = 0.0
 	airborne = false
 	lean_vel *= 0.5
@@ -637,14 +692,93 @@ func _build_visuals() -> void:
 	leg_l.position = Vector3(-0.10, 1.00, 0.76)
 	chassis.add_child(leg_l)
 	_box(leg_l, Vector3(0.08, 0.5, 0.09), Vector3(0, -0.25, 0), pants)
+
+	# rest pose for the wheels, plus each axle's z in chassis space. Everything
+	# between chassis and the pivots turns about Y only, so a local y offset on a
+	# pivot lands as the same offset in chassis space — bar the 180 deg flip on z.
+	_wf_rest_y = _wheel_f.position.y
+	_wr_rest_y = _wheel_r.position.y
+	_wf_z = -(_steer_pivot.position.z + _wheel_f.position.z)
+	_wr_z = -_wheel_r.position.z
 	_update_visuals(0.0)
 	_update_visuals(0.0)
+
+
+## One spring-damper step for a wheel, in metres of compression. Damping is
+## asymmetric: soft going in so the stroke is visible, firm coming out so the frame
+## does not pogo. Both ends of the travel are hard stops.
+func _sus_step(x: float, v: float, target: float, hz: float, travel: float, dt: float,
+		zeta_out := SUS_ZETA_R) -> Vector2:
+	var w := TAU * hz
+	var zeta := SUS_ZETA_C if v > 0.0 else zeta_out
+	v += (-w * w * (x - target) - 2.0 * zeta * w * v) * dt
+	x += v * dt
+	if x <= 0.0:
+		x = 0.0
+		v = maxf(v, 0.0)   # topped out against the droop stop
+	elif x >= travel:
+		x = travel
+		v = minf(v, 0.0)   # bottomed: the rest of the hit goes straight into the frame
+	return Vector2(x, v)
+
+
+## Move the springs one frame. Reads the sim, writes nothing back to it.
+func _update_suspension(dt: float) -> void:
+	if dt <= 0.0:
+		return
+	var tf := 0.0
+	var tr := 0.0
+	var rider_to := 0.0
+	if not airborne:
+		# the same weight transfer the brake model runs on, read back off the frame's
+		# accel: braking loads the front, drive loads the rear
+		var xfer := clampf(-_long_a * COM_HEIGHT / (GRAV * WHEELBASE), -0.6, 0.6)
+		if xfer < 0.0:
+			xfer *= SUS_SQUAT
+		tf = SUS_TRAVEL_F * (SUS_SAG + xfer * SUS_XFER)
+		tr = SUS_TRAVEL_R * (SUS_SAG - xfer * SUS_XFER)
+		# preload sits on both ends, harder on the front when the front brake came in
+		# with it — that is the nose dip the pop bonus is paying for
+		var pre := crouch * SUS_PRELOAD
+		tf = maxf(tf, SUS_TRAVEL_F * (pre + crouch * _preload_bf * SUS_PRELOAD_BF))
+		tr = maxf(tr, SUS_TRAVEL_R * pre)
+		tf = clampf(tf, 0.0, SUS_TRAVEL_F)
+		tr = clampf(tr, 0.0, SUS_TRAVEL_R)
+		rider_to = SUS_RIDER_DROP * crouch
+	# airborne: nothing is holding the wheels up, so both springs run out to droop
+	var s := _sus_step(_sus_f, _sus_fv, tf, SUS_HZ_F, SUS_TRAVEL_F, dt)
+	_sus_f = s.x
+	_sus_fv = s.y
+	s = _sus_step(_sus_r, _sus_rv, tr, SUS_HZ_R, SUS_TRAVEL_R, dt)
+	_sus_r = s.x
+	_sus_rv = s.y
+	s = _sus_step(_rider, _rider_v, rider_to, SUS_RIDER_HZ, SUS_RIDER_DROP, dt, SUS_RIDER_ZETA)
+	_rider = s.x
+	_rider_v = s.y
+	if _land_vy < 0.0:
+		# fed in at the end of the frame on purpose: the frame the sim snaps to the
+		# ground already shows the whole drop, and a stroke on top of it lands twice
+		var kick := minf(-_land_vy * SUS_LAND_SHARE, SUS_LAND_MAX)
+		_sus_fv += kick
+		_sus_rv += kick
+		_land_vy = 0.0
 
 
 func _update_visuals(dt: float) -> void:
+	_update_suspension(dt)
+	# front compressed more than rear = nose down, and nose down is negative here:
+	# airborne _pitch is atan2(vy, speed), so climbing reads positive
+	var sus_pitch := -atan((_sus_f - _sus_r) / WHEELBASE)
+	var ch_y := SUS_SAG * (SUS_TRAVEL_F + SUS_TRAVEL_R) * 0.5 \
+		- (_sus_f + _sus_r) * 0.5 - _rider
 	chassis.rotation.z = -lean
-	chassis.rotation.x = _pitch
-	chassis.position.y = -0.16 * crouch
+	chassis.rotation.x = _pitch + sus_pitch
+	chassis.position.y = ch_y
+	# The tires are on the road; only the frame travels. Undo at each axle the height
+	# the frame's own stroke just added, so the travel reads against the wheels.
+	# _pitch stays in — that is the bike lying along the ground, wheels and all.
+	_wheel_f.position.y = _wf_rest_y - ch_y + _wf_z * sus_pitch
+	_wheel_r.position.y = _wr_rest_y - ch_y + _wr_z * sus_pitch
 	_wheel_angle += speed / WHEEL_R * dt
 	_steer_pivot.rotation.y = steer
 	_wheel_f.rotation.x = _wheel_angle

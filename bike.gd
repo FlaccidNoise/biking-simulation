@@ -41,6 +41,10 @@ const CRR := 0.006
 const BRAKE_FRONT := 7.0          # m/s^2 demand at full pull
 const BRAKE_REAR := 4.0
 const MU := 1.1                   # tire grip
+const BRAKE_KINETIC := 0.7        # grip a locked wheel keeps once it stops rolling
+const SLIDE_RISE := 0.25          # s a locked rear takes to work up to a full slide
+const SLIDE_FALL := 0.35          # s the tires take to hook back up
+const SLIDE_GRIP := 0.55          # lateral grip left at full slide
 const GRIP_CRASH := 1.55          # multiple of grip that ends the slide in a crash
 const SCRUB_RATE := 3.0           # how fast speed bleeds once past grip
 const HANDLING := 1.0             # scales peak turn authority — upgrade hook
@@ -84,6 +88,7 @@ var cadence := 0.0                # smoothed, for HUD
 var stroke := 0.0                 # kick strength on the frame a pedal is stamped, decays fast
 var state := RIDING
 var skid := false
+var _slide := 0.0                 # 0..1 how far a locked rear has broken away
 var danger := 0.0                  # 0..1 crash-risk telegraph, max of near-threshold signals
 var foot_down := false             # a foot is planted (very low speed balance save)
 var message := ""
@@ -156,6 +161,7 @@ func reset_to(pos: Vector3) -> void:
 	_jump_buf = 0.0
 	_coyote = 0.0
 	_pitch = 0.0
+	_slide = 0.0
 	danger = 0.0
 	state = RIDING
 	rotation.y = yaw
@@ -293,24 +299,29 @@ func _physics_process(dt: float) -> void:
 		var rear_demand := br * BRAKE_REAR
 		var front_demand := bf * BRAKE_FRONT
 		var total_demand := front_demand + rear_demand
-		# quasi-static weight transfer: braking unloads the rear wheel
-		var rear_frac := clampf((WHEELBASE - CG_FRONT_DIST) / WHEELBASE \
-			- total_demand * COM_HEIGHT / (GRAV * WHEELBASE), 0.0, 1.0)
 		var endo_thresh := GRAV * CG_FRONT_DIST / COM_HEIGHT
 		endo_frac = clampf((total_demand / endo_thresh - 0.75) / 0.25, 0.0, 1.0)
 		if total_demand > endo_thresh and speed > 2.0:
 			_crash("ENDO — over the bars!")
 			return
-		var rear_avail := MU * rear_frac * GRAV
-		if rear_demand > rear_avail and rear_demand > 0.1:
+		# Weight transfer follows the decel the tires DELIVER, not the demand. A
+		# locked rear delivers little, so it stays loaded; driving the transfer off
+		# the demand unloaded it as though the demand had landed and the stop never
+		# ended. Damped iteration, because the kinetic step makes the plain fixed
+		# point oscillate between locked and rolling.
+		var decel := total_demand
+		for i in 4:
+			decel = 0.5 * (decel + _brake_delivered(decel, front_demand, rear_demand))
+		brake_decel = _brake_delivered(decel, front_demand, rear_demand)
+		var rear_frac := _rear_frac(decel)
+		if rear_demand > MU * rear_frac * GRAV and rear_demand > 0.1:
 			skid = true  # rear locks: less decel, less lateral grip
-			rear_demand = rear_avail * 0.7
 		var front_avail := MU * (1.0 - rear_frac) * GRAV
 		var lat_now := absf(speed * tan(steer) / WHEELBASE * speed)
 		if front_demand + lat_now * 0.6 > front_avail * 1.15 and speed > 3.0:
 			_crash("WASHOUT — front tire let go")
 			return
-		brake_decel = front_demand + rear_demand
+	_slide = move_toward(_slide, 1.0 if skid else 0.0, dt / (SLIDE_RISE if skid else SLIDE_FALL))
 
 	# ---------- longitudinal ----------
 	var drag := 0.5 * RHO * CDA * speed * absf(speed) * (AIR_DRAG_MULT if airborne else 1.0)
@@ -371,10 +382,18 @@ func _physics_process(dt: float) -> void:
 	else:
 		# friction circle: cornering + braking share grip
 		var lat_a := yaw_rate * speed
-		var grip := MU * GRAV * (0.55 if skid else 1.0)
+		var grip := MU * GRAV * lerpf(1.0, SLIDE_GRIP, _slide)
 		var grip_cap := grip * GRIP_CRASH
 		var total_a := sqrt(lat_a * lat_a + accel * accel)
 		grip_frac = clampf((total_a - grip) / (grip_cap - grip), 0.0, 1.0)
+		# A rear part-way into a slide is heading for SLIDE_GRIP, and that crash
+		# threshold drops faster than the telegraph can climb toward it — read the
+		# warning part-way against where the grip is going, weighted by how far
+		# gone the slide is. At _slide 0 and 1 the two readings agree, so this only
+		# fills in the transient.
+		var slid := MU * GRAV * SLIDE_GRIP
+		grip_frac = lerpf(grip_frac,
+			clampf((total_a - slid) / (slid * (GRIP_CRASH - 1.0)), 0.0, 1.0), _slide)
 		if total_a > grip_cap and speed > 3.0:
 			_crash("SLIDEOUT — asked for more grip than the tires have")
 			return
@@ -438,6 +457,21 @@ func _physics_process(dt: float) -> void:
 	_pitch = lerpf(_pitch, pitch_to, 1.0 - exp(-12.0 * dt))
 	danger = maxf(maxf(grip_frac, endo_frac), maxf(lean_frac, land_frac))
 	_update_visuals(dt)
+
+
+## Share of the load the rear wheel still carries under `a` m/s^2 of braking.
+func _rear_frac(a: float) -> float:
+	return clampf((WHEELBASE - CG_FRONT_DIST) / WHEELBASE
+		- a * COM_HEIGHT / (GRAV * WHEELBASE), 0.0, 1.0)
+
+
+## Decel the tires deliver with the weight sitting where `a` m/s^2 puts it.
+## A rear asked for more than its share locks and falls back to kinetic grip.
+func _brake_delivered(a: float, front_demand: float, rear_demand: float) -> float:
+	var rf := _rear_frac(a)
+	var rear_cap := MU * rf * GRAV
+	var rear := rear_demand if rear_demand <= rear_cap else rear_cap * BRAKE_KINETIC
+	return minf(front_demand, MU * (1.0 - rf) * GRAV) + rear
 
 
 ## Drive multiplier for one pedal. `s` is the sine of that pedal's crank angle,

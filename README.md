@@ -59,10 +59,11 @@ assets/         models and textures
 ## Status
 
 Prototype. The traversal feel is the thing being tested: pedal-alternation
-drivetrain, dual brakes with weight transfer, lean cornering, preload jump,
-ramps and rollers where speed comes from terrain, crash telegraphs (rumble,
-red vignette, tire chirp), and a speed-feel camera. There is no game loop,
-scoring, or objective yet.
+drivetrain, dual brakes with weight transfer, suspension travel with landing
+compression and rebound, steerable rear-brake slides, track-stand foot dabs,
+rider secondary motion, lean cornering, preload jump, ramps and rollers where
+speed comes from terrain, crash telegraphs (rumble, red vignette, tire chirp),
+and a speed-feel camera. There is no game loop, scoring, or objective yet.
 
 ## License
 
